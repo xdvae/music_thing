@@ -12,8 +12,25 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, text::LayoutJob};
 
-/// Characters from empty to full.
-pub const RAMP: &[char] = &[' ', '.', ':', '-', '=', '+', '*', 'x', '#', '%', '@'];
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Character sets, each from empty to full. Picked in settings.
+pub const CHARSETS: &[(&str, &[char])] = &[
+    ("classic", &[' ', '.', ':', '-', '=', '+', '*', 'x', '#', '%', '@']),
+    ("blocks", &[' ', '░', '░', '▒', '▒', '▓', '▓', '█']),
+    ("dots", &[' ', '.', '·', ':', '•', 'o', 'O', '●']),
+    ("binary", &[' ', ' ', '.', '0', '1', '0', '1']),
+    ("lines", &[' ', '-', '=', '≡', '#']),
+];
+static CHARSET: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_charset(i: usize) {
+    CHARSET.store(i.min(CHARSETS.len() - 1), Ordering::Relaxed);
+}
+
+fn ramp() -> &'static [char] {
+    CHARSETS[CHARSET.load(Ordering::Relaxed).min(CHARSETS.len() - 1)].1
+}
 const GRID: usize = 64;
 
 /// Brightness grid of one cover, values 0..1 (0 = background / empty).
@@ -54,13 +71,13 @@ impl ArtStore {
             let ctx = ctx.clone();
             std::thread::spawn(move || {
                 loop {
-                    let job = rx.lock().unwrap().recv();
+                    let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
                     let Ok((id, url)) = job else { return };
                     let slot = match fetch(&url).or_else(|_| fetch(&format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"))) {
                         Ok(c) => Slot::Ready(Arc::new(c)),
                         Err(_) => Slot::Failed,
                     };
-                    slots.lock().unwrap().insert(id, slot);
+                    slots.lock().unwrap_or_else(|e| e.into_inner()).insert(id, slot);
                     ctx.request_repaint();
                 }
             });
@@ -70,7 +87,7 @@ impl ArtStore {
 
     /// The cover for a song, starting a download the first time it's asked for.
     pub fn get(&self, id: &str, url: impl FnOnce() -> String) -> Option<Arc<Cover>> {
-        let mut slots = self.slots.lock().unwrap();
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         match slots.get(id) {
             Some(Slot::Ready(c)) => Some(c.clone()),
             Some(Slot::Loading) | Some(Slot::Failed) => None,
@@ -84,7 +101,7 @@ impl ArtStore {
 
     /// Forget covers not in `keep` once the store gets large.
     pub fn trim(&self, keep: &HashSet<String>) {
-        let mut slots = self.slots.lock().unwrap();
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         if slots.len() > 400 {
             slots.retain(|k, s| keep.contains(k) || matches!(s, Slot::Loading));
         }
@@ -221,6 +238,8 @@ pub fn paint(
     let rows = ((rect.height() / cell_h).floor() as usize).max(1);
     let font_id = FontId::new(size, font.clone());
 
+    let ramp = ramp();
+    let top = ramp.len() - 1;
     let mut job = LayoutJob::default();
     let mut run = String::new();
     let mut run_level: usize = usize::MAX;
@@ -228,7 +247,7 @@ pub fn paint(
         if run.is_empty() {
             return;
         }
-        let a = 0.35 + 0.65 * (level as f32 / (RAMP.len() - 1) as f32);
+        let a = 0.35 + 0.65 * (level as f32 / top as f32);
         let color = fg.gamma_multiply(a);
         job.append(run, 0.0, egui::TextFormat { font_id: font_id.clone(), color, line_height: Some(cell_h), ..Default::default() });
         run.clear();
@@ -242,16 +261,16 @@ pub fn paint(
                 Some(c) => c.sample(u, v),
                 None => generated(seed, u, v),
             };
-            let level = ((val * (RAMP.len() - 1) as f32).round() as usize).min(RAMP.len() - 1);
+            let level = ((val * top as f32).round() as usize).min(top);
             if level != run_level {
-                push(&mut job, &mut run, run_level.min(RAMP.len() - 1));
+                push(&mut job, &mut run, run_level.min(top));
                 run_level = level;
             }
-            run.push(RAMP[level]);
+            run.push(ramp[level]);
         }
         run.push('\n');
     }
-    push(&mut job, &mut run, run_level.min(RAMP.len() - 1));
+    push(&mut job, &mut run, run_level.min(top));
 
     let galley = painter.layout_job(job);
     let pos = Pos2::new(rect.left(), rect.top() + (rect.height() - rows as f32 * cell_h) / 2.0);

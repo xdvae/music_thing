@@ -4,6 +4,8 @@
 mod art;
 mod lyrics;
 mod net;
+mod resolve;
+mod settings;
 mod store;
 mod stream;
 mod tap;
@@ -22,24 +24,48 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 
+use resolve::Resolver;
+use settings::Settings;
 use stream::Stream;
 use tap::{Levels, Tap};
-use track::Track;
+use track::{Album, Track};
 
 fn main() -> eframe::Result {
     // TLS crypto backend for the HTTP client.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     store::remove_old_audio_cache();
+    install_panic_log();
 
+    let s = Settings::load();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("tunebox")
             .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([980.0, 640.0]),
+            .with_min_inner_size([980.0, 640.0])
+            .with_fullscreen(s.start_fullscreen)
+            // Stay hidden until the first frame is drawn, so the window doesn't
+            // flash blank and look like it "opens twice".
+            .with_visible(false),
         ..Default::default()
     };
     eframe::run_native("tunebox", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+/// Write panics to a log file so a crash leaves a trace.
+fn install_panic_log() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(d) = directories::ProjectDirs::from("", "", "tunebox") {
+            let _ = std::fs::create_dir_all(d.data_dir());
+            let msg = format!("{} — {info}\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(d.data_dir().join("crash.log")) {
+                let _ = f.write_all(msg.as_bytes());
+            }
+        }
+        default(info);
+    }));
 }
 
 type BoxSource = Box<dyn Source + Send>;
@@ -47,10 +73,16 @@ type BoxSource = Box<dyn Source + Send>;
 /// Results coming back from worker threads.
 pub enum Msg {
     Search { req: u64, result: Result<Vec<Track>, String>, source: &'static str },
-    Picks { result: Result<Vec<Track>, String>, title: String },
-    Ready { req: u64, track: Track, result: Result<BoxSource, String> },
+    Albums { req: u64, result: Result<Vec<Album>, String> },
+    AlbumPage { id: String, result: Result<(Album, Vec<Track>), String> },
+    Suggest { req: u64, texts: Vec<String>, songs: Vec<Track>, albums: Vec<Album> },
+    Recs { sections: Vec<RecSection> },
+    Radio { after: String, tracks: Vec<Track> },
+    Ready { req: u64, track: Track, result: Result<(BoxSource, bool), String> },
+    Seeked { req: u64, rebuilt: bool },
     Lyrics { id: String, lyrics: lyrics::Lyrics },
-    Saved { result: Result<PathBuf, String> },
+    Saved { track: Track, result: Result<PathBuf, String> },
+    YtdlpInfo(String),
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -60,13 +92,6 @@ pub enum State {
     Playing,
 }
 
-#[derive(PartialEq, Clone, Copy, Debug)]
-pub enum Page {
-    Home,
-    Search,
-    Liked,
-}
-
 #[derive(PartialEq, Clone, Copy)]
 pub enum Repeat {
     Off,
@@ -74,15 +99,98 @@ pub enum Repeat {
     One,
 }
 
+#[derive(PartialEq, Clone, Copy)]
+pub enum SearchTab {
+    Songs,
+    Albums,
+}
+
+#[derive(Clone)]
+pub struct SearchView {
+    pub query: String,
+    pub req: u64,
+    pub loading: bool,
+    pub songs: Vec<Track>,
+    pub albums: Vec<Album>,
+    pub albums_loading: bool,
+    pub tab: SearchTab,
+}
+
+#[derive(Clone)]
+pub struct AlbumView {
+    pub album: Album,
+    pub tracks: Vec<Track>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+/// A row of recommendations on the home screen.
+#[derive(Clone)]
+pub struct RecSection {
+    pub title: String,
+    pub subtitle: String,
+    pub tracks: Vec<Track>,
+}
+
+/// One screen. Back/forward move between these, and each remembers what it
+/// was showing (search results, album songs…).
+#[derive(Clone)]
+pub enum View {
+    Home,
+    Search(SearchView),
+    Album(AlbumView),
+    /// A list of songs with a title (e.g. "show all" on a home row).
+    List(String, Vec<Track>),
+    Liked,
+    Downloads,
+    History,
+    Settings,
+}
+
+impl View {
+    pub fn same_place(&self, other: &View) -> bool {
+        match (self, other) {
+            (View::Search(a), View::Search(b)) => a.query == b.query,
+            (View::Album(a), View::Album(b)) => a.album.browse_id == b.album.browse_id,
+            (View::List(a, _), View::List(b, _)) => a == b,
+            (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
+        }
+    }
+}
+
 pub enum LyricsState {
     Loading,
     Done(lyrics::Lyrics),
 }
 
+#[derive(Default)]
+pub struct Suggest {
+    pub for_query: String,
+    pub req: u64,
+    pub texts: Vec<String>,
+    pub songs: Vec<Track>,
+    pub albums: Vec<Album>,
+    pub open: bool,
+    pub typed_at: Option<Instant>,
+}
+
+enum SeekCmd {
+    Seek { req: u64, to: Duration },
+    /// The whole song is in memory now: reopen it as seekable, then seek.
+    Rebuild { req: u64, to: Duration, stream: Arc<Stream>, paused: bool },
+}
+
 struct Audio {
     // The device sink must stay alive for sound to keep coming out.
     _sink: MixerDeviceSink,
-    player: Player,
+    player: Arc<Player>,
+}
+
+/// Holding an arrow key: where the scrub preview is.
+pub struct Scrub {
+    pub dir: f32,
+    pub since: Instant,
+    pub preview: Option<f32>,
 }
 
 pub struct App {
@@ -92,25 +200,30 @@ pub struct App {
 
     ytdlp: Option<PathBuf>,
     audio: Option<Audio>,
+    seeker: Option<Sender<SeekCmd>>,
+    pub resolver: Arc<Resolver>,
     pub art: art::ArtStore,
     pub lib: store::Library,
+    pub settings: Settings,
 
     // navigation
-    pub page: Page,
-    back: Vec<Page>,
-    fwd: Vec<Page>,
+    pub view: View,
+    back: Vec<View>,
+    fwd: Vec<View>,
     pub now_view: bool,
     pub focus_search: bool,
+    req_counter: u64,
 
-    // search
+    // search box
     pub query: String,
-    pub last_query: String,
-    pub results: Vec<Track>,
-    pub searching: bool,
-    search_req: u64,
-    pub picks: Vec<Track>,
-    pub picks_title: String,
-    pub picks_loading: bool,
+    pub suggest: Suggest,
+
+    // home
+    pub recs: Vec<RecSection>,
+    pub recs_loading: bool,
+    recs_at: Option<Instant>,
+    plays_since_recs: u32,
+    radio_for: Option<String>,
 
     // playback
     pub queue: Vec<Track>,
@@ -119,30 +232,38 @@ pub struct App {
     pub duration: Option<Duration>,
     pub state: State,
     play_req: u64,
-    /// The song currently streaming into memory.
     current: Option<Arc<Stream>>,
-    /// The next song, streaming ahead so the switch is instant.
     upcoming: Option<Arc<Stream>>,
-    /// Whether the playing source can seek (true once fully in memory).
     seekable: bool,
+    seek_req: u64,
+    pub pending_seek: Option<(Duration, Instant)>,
     pub shuffle: bool,
     pub repeat: Repeat,
     pub levels: Arc<Levels>,
     pub viz: Vec<f32>,
     pub seek_drag: Option<f32>,
+    pub scrub: Option<Scrub>,
+    pub play_started: Option<Instant>,
 
     pub lyrics: HashMap<String, LyricsState>,
     pub show_lyrics: bool,
+    pub ytdlp_info: String,
+    pub confirm: Option<(&'static str, Instant)>,
 
     pub status: String,
     pub status_at: Instant,
     pub started: Instant,
+    frames: u64,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let settings = Settings::load();
         theme::install_fonts(&cc.egui_ctx);
         theme::style(&cc.egui_ctx);
+        theme::set_accent(settings.accent);
+        art::set_charset(settings.charset);
+        cc.egui_ctx.set_zoom_factor(settings.ui_scale);
         let (tx, rx) = channel();
 
         let ytdlp = ytdlp::binary();
@@ -150,7 +271,7 @@ impl App {
         let audio = match DeviceSinkBuilder::open_default_sink() {
             Ok(mut sink) => {
                 sink.log_on_drop(false);
-                let player = Player::connect_new(sink.mixer());
+                let player = Arc::new(Player::connect_new(sink.mixer()));
                 Some(Audio { _sink: sink, player })
             }
             Err(e) => {
@@ -162,27 +283,35 @@ impl App {
             status = "yt-dlp not found — put yt-dlp next to tunebox or on your PATH".into();
         }
 
+        let mut lib = store::Library::load();
+        if lib.refresh_downloads(&settings.download_dir()) {
+            lib.save();
+        }
+
         let mut app = Self {
             tx,
             rx,
             ctx: cc.egui_ctx.clone(),
+            resolver: Resolver::new(ytdlp.clone(), settings.quality.format().to_string()),
             ytdlp,
+            seeker: None,
             audio,
             art: art::ArtStore::new(cc.egui_ctx.clone()),
-            lib: store::Library::load(),
-            page: Page::Home,
+            lib,
+            settings,
+            view: View::Home,
             back: vec![],
             fwd: vec![],
             now_view: false,
             focus_search: false,
+            req_counter: 0,
             query: String::new(),
-            last_query: String::new(),
-            results: vec![],
-            searching: false,
-            search_req: 0,
-            picks: vec![],
-            picks_title: String::new(),
-            picks_loading: false,
+            suggest: Suggest::default(),
+            recs: vec![],
+            recs_loading: false,
+            recs_at: None,
+            plays_since_recs: 0,
+            radio_for: None,
             queue: vec![],
             queue_pos: 0,
             now: None,
@@ -192,20 +321,36 @@ impl App {
             current: None,
             upcoming: None,
             seekable: false,
+            seek_req: 0,
+            pending_seek: None,
             shuffle: false,
             repeat: Repeat::Off,
             levels: Arc::default(),
             viz: vec![0.0; 26],
             seek_drag: None,
+            scrub: None,
+            play_started: None,
             lyrics: HashMap::new(),
             show_lyrics: false,
+            ytdlp_info: String::new(),
+            confirm: None,
             status,
             status_at: Instant::now(),
             started: Instant::now(),
+            frames: 0,
         };
+        app.start_seeker();
         app.apply_volume();
-        app.load_picks();
+        app.load_recs();
+        // Get links ready for what's on the home screen.
+        let ids: Vec<String> = app.lib.history.iter().take(4).map(|t| t.id.clone()).collect();
+        app.preload(&ids, false);
         app
+    }
+
+    fn next_req(&mut self) -> u64 {
+        self.req_counter += 1;
+        self.req_counter
     }
 
     pub fn set_status(&mut self, s: impl Into<String>) {
@@ -220,28 +365,60 @@ impl App {
         }
     }
 
+    pub fn change_volume(&mut self, delta: f32) {
+        self.lib.volume = (self.lib.volume + delta).clamp(0.0, 1.0);
+        self.apply_volume();
+    }
+
+    pub fn format(&self) -> &'static str {
+        self.settings.quality.format()
+    }
+
+    /// Look up stream links ahead of time (if enabled).
+    pub fn preload(&self, ids: &[String], urgent: bool) {
+        if !self.settings.preload && !urgent {
+            return;
+        }
+        let ids: Vec<String> = ids
+            .iter()
+            .filter(|i| !i.starts_with("file:") && self.lib.local_file(i).is_none())
+            .cloned()
+            .collect();
+        self.resolver.want(&ids, urgent);
+    }
+
     // ---------- navigation ----------
 
-    pub fn go(&mut self, page: Page) {
+    pub fn go(&mut self, v: View) {
         self.now_view = false;
-        if page != self.page {
-            self.back.push(self.page);
-            self.fwd.clear();
-            self.page = page;
+        self.suggest.open = false;
+        if self.view.same_place(&v) {
+            self.view = v;
+            self.on_enter_view();
+            return;
         }
+        let old = std::mem::replace(&mut self.view, v);
+        self.back.push(old);
+        if self.back.len() > 50 {
+            self.back.remove(0);
+        }
+        self.fwd.clear();
+        self.on_enter_view();
     }
     pub fn go_back(&mut self) {
         if self.now_view {
             self.now_view = false;
-        } else if let Some(p) = self.back.pop() {
-            self.fwd.push(self.page);
-            self.page = p;
+        } else if let Some(v) = self.back.pop() {
+            let cur = std::mem::replace(&mut self.view, v);
+            self.fwd.push(cur);
+            self.on_enter_view();
         }
     }
     pub fn go_forward(&mut self) {
-        if let Some(p) = self.fwd.pop() {
-            self.back.push(self.page);
-            self.page = p;
+        if let Some(v) = self.fwd.pop() {
+            let cur = std::mem::replace(&mut self.view, v);
+            self.back.push(cur);
+            self.on_enter_view();
         }
     }
     pub fn can_back(&self) -> bool {
@@ -249,6 +426,30 @@ impl App {
     }
     pub fn can_forward(&self) -> bool {
         !self.fwd.is_empty()
+    }
+    fn on_enter_view(&mut self) {
+        match &self.view {
+            View::Search(s) => self.query = s.query.clone(),
+            View::Downloads => {
+                if self.lib.refresh_downloads(&self.settings.download_dir()) {
+                    self.lib.save();
+                }
+            }
+            View::Settings => self.load_ytdlp_info(),
+            View::Home => {
+                // Freshen recommendations after a few new plays.
+                let stale = self.recs_at.is_none_or(|t| t.elapsed() > Duration::from_secs(20 * 60));
+                if !self.recs_loading && (self.plays_since_recs >= 3 || stale) {
+                    self.load_recs();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Every view, current and in history (to deliver async results).
+    fn all_views_mut(&mut self) -> impl Iterator<Item = &mut View> {
+        std::iter::once(&mut self.view).chain(self.back.iter_mut()).chain(self.fwd.iter_mut())
     }
 
     // ---------- search ----------
@@ -259,19 +460,26 @@ impl App {
             return;
         }
         self.query = q.clone();
-        self.last_query = q.clone();
-        self.go(Page::Search);
-        self.search_req += 1;
-        let req = self.search_req;
-        self.searching = true;
-        self.results.clear();
+        self.suggest.open = false;
+        let req = self.next_req();
+        let link = ytdlp::video_id_from_link(&q);
+        self.go(View::Search(SearchView {
+            query: q.clone(),
+            req,
+            loading: true,
+            songs: vec![],
+            albums: vec![],
+            albums_loading: link.is_none(),
+            tab: SearchTab::Songs,
+        }));
 
-        let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
-        let ytdlp = self.ytdlp.clone();
+        let (tx, ctx, ytdlp) = (self.tx.clone(), self.ctx.clone(), self.ytdlp.clone());
+        let source = self.settings.search_source;
+        let q2 = q.clone();
+        let link2 = link.clone();
         std::thread::spawn(move || {
             // A pasted YouTube link: just that one song.
-            if let Some(id) = ytdlp::video_id_from_link(&q) {
+            if let Some(id) = link2 {
                 let result = match &ytdlp {
                     Some(bin) => ytdlp::lookup(bin, &id).map(|t| vec![t]),
                     None => Err("yt-dlp not found".into()),
@@ -280,51 +488,215 @@ impl App {
                 ctx.request_repaint();
                 return;
             }
-            let (result, source) = search_any(&q, ytdlp.as_deref());
-            let _ = tx.send(Msg::Search { req, result, source });
+            let (result, src) = search_any(&q2, ytdlp.as_deref(), source);
+            let _ = tx.send(Msg::Search { req, result, source: src });
+            ctx.request_repaint();
+        });
+        if link.is_none() {
+            let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+            std::thread::spawn(move || {
+                let result = ytmusic::search_albums(&q);
+                let _ = tx.send(Msg::Albums { req, result });
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    /// Typing in the search box: ask for suggestions after a short pause.
+    pub fn query_changed(&mut self) {
+        self.suggest.typed_at = Some(Instant::now());
+        self.suggest.open = !self.query.trim().is_empty();
+    }
+
+    fn maybe_suggest(&mut self) {
+        let Some(t) = self.suggest.typed_at else { return };
+        if t.elapsed() < Duration::from_millis(220) {
+            return;
+        }
+        self.suggest.typed_at = None;
+        let q = self.query.trim().to_string();
+        if q.is_empty() || q == self.suggest.for_query || !self.settings.suggestions || ytdlp::video_id_from_link(&q).is_some() {
+            return;
+        }
+        let req = self.next_req();
+        self.suggest.req = req;
+        self.suggest.for_query = q.clone();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let (texts, songs, albums) = ytmusic::suggestions(&q).unwrap_or_default();
+            let _ = tx.send(Msg::Suggest { req, texts, songs, albums });
             ctx.request_repaint();
         });
     }
 
-    /// Songs for the home screen: more from the last artist you played.
-    fn load_picks(&mut self) {
-        let (q, title) = match self.lib.history.first() {
-            Some(t) if !t.artist.is_empty() => (format!("{} songs", t.artist), format!("More like {}", t.artist)),
-            _ => ("top hits".to_string(), "Start here".to_string()),
-        };
-        self.picks_loading = true;
-        let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
-        let ytdlp = self.ytdlp.clone();
+    /// Songs from your own liked / history / downloads that match what you type.
+    pub fn local_matches(&self, limit: usize) -> Vec<Track> {
+        let q = self.query.trim().to_lowercase();
+        if q.chars().count() < 2 {
+            return vec![];
+        }
+        let mut out: Vec<Track> = Vec::new();
+        for t in self.lib.liked.iter().chain(&self.lib.history).chain(self.lib.downloads.iter().map(|d| &d.track)) {
+            if out.len() >= limit {
+                break;
+            }
+            let hay = format!("{} {}", t.title, t.artist).to_lowercase();
+            if q.split_whitespace().all(|w| hay.contains(w)) && !out.iter().any(|o| o.id == t.id) {
+                out.push(t.clone());
+            }
+        }
+        out
+    }
+
+    pub fn open_album(&mut self, album: Album) {
+        let id = album.browse_id.clone();
+        self.go(View::Album(AlbumView { album, tracks: vec![], loading: true, error: None }));
+        let (tx, ctx, ytdlp) = (self.tx.clone(), self.ctx.clone(), self.ytdlp.clone());
         std::thread::spawn(move || {
-            let (result, _) = search_any(&q, ytdlp.as_deref());
-            let _ = tx.send(Msg::Picks { result, title });
+            let result = ytmusic::album(&id).or_else(|e| match &ytdlp {
+                Some(bin) => ytdlp::album(bin, &id).map_err(|e2| format!("{e}; {e2}")),
+                None => Err(e),
+            });
+            let _ = tx.send(Msg::AlbumPage { id, result });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Open the album a song belongs to (or search for it).
+    pub fn open_album_of(&mut self, t: &Track) {
+        match (&t.album_id, &t.album) {
+            (Some(id), name) => self.open_album(Album {
+                browse_id: id.clone(),
+                title: name.clone().unwrap_or_default(),
+                artist: t.artist.clone(),
+                kind: "Album".into(),
+                year: String::new(),
+                thumbnail: t.thumbnail.clone(),
+            }),
+            (None, Some(name)) => {
+                let q = format!("{} {}", t.artist, name);
+                self.start_search(&q);
+                if let View::Search(s) = &mut self.view {
+                    s.tab = SearchTab::Albums;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---------- recommendations ----------
+
+    /// Build the home screen rows from YouTube Music's song radio, seeded
+    /// with what you've played and liked.
+    pub fn load_recs(&mut self) {
+        self.recs_loading = true;
+        self.recs_at = Some(Instant::now());
+        self.plays_since_recs = 0;
+        let history: Vec<Track> = self.lib.history.iter().take(30).cloned().collect();
+        let liked: Vec<Track> = self.lib.liked.iter().take(20).cloned().collect();
+        let (tx, ctx, ytdlp) = (self.tx.clone(), self.ctx.clone(), self.ytdlp.clone());
+        let source = self.settings.search_source;
+        std::thread::spawn(move || {
+            let sections = build_recs(&history, &liked, ytdlp.as_deref(), source);
+            let _ = tx.send(Msg::Recs { sections });
             ctx.request_repaint();
         });
     }
 
     // ---------- playback ----------
 
-    /// Play `queue[pos]`, streaming it.
+    fn start_seeker(&mut self) {
+        let Some(a) = &self.audio else { return };
+        let player = a.player.clone();
+        let levels = self.levels.clone();
+        let (stx, srx) = channel::<SeekCmd>();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        // Seeking waits for the audio thread to confirm, which can take a
+        // while (or forever, at the very end of a song). Doing it here keeps
+        // the window responsive no matter what.
+        std::thread::spawn(move || {
+            while let Ok(mut cmd) = srx.recv() {
+                // Only the newest request matters.
+                while let Ok(newer) = srx.try_recv() {
+                    cmd = newer;
+                }
+                match cmd {
+                    SeekCmd::Seek { req, to } => {
+                        let _ = player.try_seek(to);
+                        let _ = tx.send(Msg::Seeked { req, rebuilt: false });
+                    }
+                    SeekCmd::Rebuild { req, to, stream, paused } => {
+                        if let Ok(src) = open_complete(&stream) {
+                            player.clear();
+                            player.append(Tap::new(src, levels.clone()));
+                            if !paused {
+                                player.play();
+                            }
+                            let _ = player.try_seek(to);
+                        }
+                        let _ = tx.send(Msg::Seeked { req, rebuilt: true });
+                    }
+                }
+                ctx.request_repaint();
+            }
+        });
+        self.seeker = Some(stx);
+    }
+
+    /// Play `queue[pos]`: from a downloaded file, from a link looked up in
+    /// advance (fast), or through yt-dlp.
     pub fn play_at(&mut self, queue: Vec<Track>, pos: usize) {
         let Some(track) = queue.get(pos).cloned() else { return };
-        let Some(bin) = self.ytdlp.clone() else {
-            self.set_status("yt-dlp not found — can't play");
-            return;
-        };
         if self.audio.is_none() {
             self.set_status("no audio output device");
+            return;
+        }
+        let local = self.lib.local_file(&track.id);
+        if local.is_none() && self.ytdlp.is_none() {
+            self.set_status("yt-dlp not found — can't play");
             return;
         }
         self.queue = queue;
         self.queue_pos = pos;
         self.play_req += 1;
         let req = self.play_req;
+        self.pending_seek = None;
+        self.seek_drag = None;
+        self.scrub = None;
 
         if let Some(a) = &self.audio {
             a.player.clear();
         }
         self.levels.clear();
+        self.state = State::Loading;
+        self.now = Some(track.clone());
+        self.duration = track.duration_secs.map(Duration::from_secs);
+        self.seekable = false;
+        self.play_started = Some(Instant::now());
+        self.lib.played(&track);
+        self.lib.save();
+        self.plays_since_recs += 1;
+        if self.show_lyrics {
+            self.ensure_lyrics();
+        }
+
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+
+        // Downloaded: play the file.
+        if let Some(path) = local {
+            if let Some(old) = self.current.take() {
+                old.cancel();
+            }
+            std::thread::spawn(move || {
+                let result = std::fs::File::open(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|f| Decoder::try_from(f).map_err(|e| e.to_string()))
+                    .map(|d| (Box::new(d) as BoxSource, true));
+                let _ = tx.send(Msg::Ready { req, track, result });
+                ctx.request_repaint();
+            });
+            return;
+        }
 
         // Reuse what's already in memory: the song streaming ahead, or the
         // current one when it's replayed.
@@ -338,13 +710,13 @@ impl App {
         }
         .or_else(|| self.current.clone().filter(|c| c.track_id == track.id && c.is_complete()));
         if let Some(old) = self.current.take() {
-            if reuse.as_ref().map_or(true, |r| !Arc::ptr_eq(r, &old)) {
+            if reuse.as_ref().is_none_or(|r| !Arc::ptr_eq(r, &old)) {
                 old.cancel();
             }
         }
         let stream = match reuse {
             Some(s) => s,
-            None => match stream::start(&bin, &track) {
+            None => match self.new_stream(&track) {
                 Ok(s) => s,
                 Err(e) => {
                     self.state = State::Idle;
@@ -354,26 +726,28 @@ impl App {
             },
         };
         self.current = Some(stream.clone());
-        self.seekable = false;
-        self.state = State::Loading;
-        self.now = Some(track.clone());
-        self.duration = track.duration_secs.map(Duration::from_secs);
-        self.lib.played(&track);
-        self.lib.save();
-        if self.show_lyrics {
-            self.ensure_lyrics();
+
+        // Get the next song's link ready too.
+        if let Some(n) = self.next_index().and_then(|i| self.queue.get(i)) {
+            self.preload(&[n.id.clone()], true);
         }
 
-        let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let result = open_streaming(&stream);
+            let result = open_streaming(&stream).map(|s| (s, false));
             let _ = tx.send(Msg::Ready { req, track, result });
             ctx.request_repaint();
         });
     }
 
-    fn start_source(&mut self, src: BoxSource) {
+    fn new_stream(&self, track: &Track) -> Result<Arc<Stream>, String> {
+        let bin = self.ytdlp.as_deref().ok_or("yt-dlp not found")?;
+        match self.resolver.get(&track.id) {
+            Some(link) => Ok(stream::start_direct(Some(bin), track, link, self.format())),
+            None => stream::start(bin, track, self.format()),
+        }
+    }
+
+    fn start_source(&mut self, src: BoxSource, seekable: bool) {
         let Some(a) = &self.audio else { return };
         if let Some(d) = src.total_duration() {
             self.duration = Some(d);
@@ -381,14 +755,23 @@ impl App {
         a.player.clear();
         a.player.append(Tap::new(src, self.levels.clone()));
         a.player.play();
+        self.seekable = seekable;
         self.state = State::Playing;
+        if let Some(t) = self.play_started.take() {
+            log_timing(t.elapsed());
+        }
     }
 
     pub fn is_paused(&self) -> bool {
-        self.audio.as_ref().map_or(true, |a| a.player.is_paused())
+        self.audio.as_ref().is_none_or(|a| a.player.is_paused())
     }
 
     pub fn position(&self) -> Duration {
+        if let Some((to, at)) = self.pending_seek {
+            if at.elapsed() < Duration::from_secs(3) {
+                return to;
+            }
+        }
         match &self.audio {
             Some(a) if self.state == State::Playing => a.player.get_pos(),
             _ => Duration::ZERO,
@@ -397,15 +780,18 @@ impl App {
 
     /// How much of the current song is in memory, 0..1 (estimate).
     pub fn buffered(&self) -> f32 {
+        if self.seekable {
+            return 1.0;
+        }
         let Some(s) = &self.current else { return 0.0 };
         if s.is_complete() {
             return 1.0;
         }
-        // YouTube AAC audio is ~130 kbit/s.
         let secs = self.duration.map(|d| d.as_secs_f32()).unwrap_or(0.0);
         if secs <= 0.0 {
             return 0.0;
         }
+        // YouTube AAC audio is ~130 kbit/s.
         (s.len() as f32 / (secs * 16_400.0)).min(0.99)
     }
 
@@ -429,34 +815,40 @@ impl App {
         }
     }
 
+    /// Seek without ever blocking the window.
     pub fn seek(&mut self, to: Duration) {
         if self.state != State::Playing {
             return;
         }
-        let Some(a) = &self.audio else { return };
-        if self.seekable {
-            let _ = a.player.try_seek(to);
-            return;
-        }
-        // Still streaming: we can only seek once the whole song is in memory.
-        let Some(s) = self.current.clone() else { return };
-        if !s.is_complete() {
-            self.set_status("still loading — you can seek in a moment");
-            return;
-        }
-        let paused = a.player.is_paused();
-        match open_complete(&s) {
-            Ok(src) => {
-                a.player.clear();
-                a.player.append(Tap::new(src, self.levels.clone()));
-                let _ = a.player.try_seek(to);
-                if !paused {
-                    a.player.play();
-                }
-                self.seekable = true;
+        // Seeking to (or past) the end just moves on.
+        if let Some(d) = self.duration {
+            if to + Duration::from_millis(1500) >= d {
+                self.on_track_end();
+                return;
             }
-            Err(e) => self.set_status(e),
         }
+        let Some(tx) = self.seeker.clone() else { return };
+        self.seek_req += 1;
+        let req = self.seek_req;
+        if self.seekable {
+            let _ = tx.send(SeekCmd::Seek { req, to });
+        } else {
+            match self.current.clone() {
+                Some(s) if s.is_complete() => {
+                    let _ = tx.send(SeekCmd::Rebuild { req, to, stream: s, paused: self.is_paused() });
+                }
+                _ => {
+                    self.set_status("still loading — you can seek in a moment");
+                    return;
+                }
+            }
+        }
+        self.pending_seek = Some((to, Instant::now()));
+    }
+
+    pub fn seek_by(&mut self, secs: f32) {
+        let p = self.position().as_secs_f32();
+        self.seek(Duration::from_secs_f32((p + secs).max(0.0)));
     }
 
     fn next_index(&self) -> Option<usize> {
@@ -480,8 +872,9 @@ impl App {
     }
 
     pub fn next(&mut self) {
-        if let Some(i) = self.next_index() {
-            self.play_at(self.queue.clone(), i);
+        match self.next_index() {
+            Some(i) => self.play_at(self.queue.clone(), i),
+            None => self.queue_ran_out(),
         }
     }
 
@@ -498,13 +891,38 @@ impl App {
         }
     }
 
-    fn on_track_end(&mut self) {
+    /// Nothing left in the queue: keep going with similar songs (if that's
+    /// on), otherwise stop cleanly.
+    fn queue_ran_out(&mut self) {
+        if let Some(a) = &self.audio {
+            a.player.clear();
+        }
         self.state = State::Idle;
+        self.levels.clear();
+        self.pending_seek = None;
+        let Some(last) = self.now.clone() else { return };
+        if self.settings.autoplay_radio && self.radio_for.as_deref() != Some(&last.id) && !last.id.starts_with("file:") {
+            self.radio_for = Some(last.id.clone());
+            self.set_status("queue finished — finding similar songs…");
+            let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+            std::thread::spawn(move || {
+                let tracks = ytmusic::radio(&last.id).unwrap_or_default();
+                let _ = tx.send(Msg::Radio { after: last.id, tracks });
+                ctx.request_repaint();
+            });
+        } else {
+            self.set_status("end of the queue");
+        }
+    }
+
+    fn on_track_end(&mut self) {
         self.levels.clear();
         if self.repeat == Repeat::One {
             self.play_at(self.queue.clone(), self.queue_pos);
         } else if self.next_index().is_some() {
             self.next();
+        } else {
+            self.queue_ran_out();
         }
     }
 
@@ -516,6 +934,36 @@ impl App {
         };
     }
 
+    /// Put a song right after the current one.
+    pub fn play_next(&mut self, t: &Track) {
+        if self.queue.is_empty() || self.now.is_none() {
+            self.play_at(vec![t.clone()], 0);
+            return;
+        }
+        let at = (self.queue_pos + 1).min(self.queue.len());
+        self.queue.insert(at, t.clone());
+        self.preload(&[t.id.clone()], true);
+        self.set_status(format!("“{}” plays next", t.title));
+    }
+
+    pub fn add_to_queue(&mut self, t: &Track) {
+        if self.queue.is_empty() || self.now.is_none() {
+            self.play_at(vec![t.clone()], 0);
+            return;
+        }
+        self.queue.push(t.clone());
+        self.set_status(format!("added “{}” to the queue", t.title));
+    }
+
+    pub fn remove_from_queue(&mut self, i: usize) {
+        if i < self.queue.len() && i != self.queue_pos {
+            self.queue.remove(i);
+            if i < self.queue_pos {
+                self.queue_pos -= 1;
+            }
+        }
+    }
+
     /// Once the current song is fully in memory, start streaming the next
     /// one so it plays without a gap. Nothing is saved to disk.
     fn stream_ahead(&mut self) {
@@ -524,15 +972,13 @@ impl App {
             return;
         }
         let Some(next) = self.next_index().and_then(|i| self.queue.get(i)).cloned() else { return };
-        if self.upcoming.as_ref().is_some_and(|u| u.track_id == next.id) {
+        if self.lib.local_file(&next.id).is_some() || self.upcoming.as_ref().is_some_and(|u| u.track_id == next.id) {
             return;
         }
         if let Some(old) = self.upcoming.take() {
             old.cancel();
         }
-        if let Some(bin) = &self.ytdlp {
-            self.upcoming = stream::start(bin, &next).ok();
-        }
+        self.upcoming = self.new_stream(&next).ok();
     }
 
     // ---------- library ----------
@@ -543,22 +989,16 @@ impl App {
         self.set_status(if liked { format!("liked “{}”", t.title) } else { format!("removed “{}” from liked", t.title) });
     }
 
-    /// The [ v save ] button: put the song in your Downloads folder.
+    /// The download button: save the song to the downloads folder.
     pub fn download(&mut self, t: &Track) {
-        let dir = directories::UserDirs::new()
-            .and_then(|u| u.download_dir().map(|d| d.to_path_buf()).or_else(|| Some(u.home_dir().join("Downloads"))))
-            .unwrap_or_else(std::env::temp_dir)
-            .join("tunebox");
+        if self.lib.local_file(&t.id).is_some() {
+            self.set_status(format!("“{}” is already downloaded", t.title));
+            return;
+        }
+        let dir = self.settings.download_dir();
         // Already have the whole song in memory? Write it straight out.
-        let in_memory = self
-            .current
-            .as_ref()
-            .filter(|s| s.track_id == t.id)
-            .and_then(|s| s.bytes());
-        let bin = self.ytdlp.clone();
-        let t = t.clone();
-        let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
+        let in_memory = self.current.as_ref().filter(|s| s.track_id == t.id).and_then(|s| s.bytes());
+        let (bin, t, tx, ctx) = (self.ytdlp.clone(), t.clone(), self.tx.clone(), self.ctx.clone());
         self.set_status(format!("downloading “{}”…", t.title));
         std::thread::spawn(move || {
             let result = match in_memory {
@@ -574,9 +1014,18 @@ impl App {
                     None => Err("yt-dlp not found".into()),
                 },
             };
-            let _ = tx.send(Msg::Saved { result });
+            let _ = tx.send(Msg::Saved { track: t, result });
             ctx.request_repaint();
         });
+    }
+
+    pub fn delete_download(&mut self, t: &Track) {
+        if let Some(p) = self.lib.local_file(&t.id) {
+            let _ = std::fs::remove_file(&p);
+        }
+        self.lib.downloads.retain(|d| d.track.id != t.id);
+        self.lib.save();
+        self.set_status(format!("deleted “{}”", t.title));
     }
 
     pub fn ensure_lyrics(&mut self) {
@@ -585,8 +1034,7 @@ impl App {
             return;
         }
         self.lyrics.insert(t.id.clone(), LyricsState::Loading);
-        let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             let lyrics = lyrics::fetch(&t);
             let _ = tx.send(Msg::Lyrics { id: t.id, lyrics });
@@ -594,76 +1042,235 @@ impl App {
         });
     }
 
+    // ---------- settings ----------
+
+    pub fn settings_changed(&mut self) {
+        theme::set_accent(self.settings.accent);
+        art::set_charset(self.settings.charset);
+        self.ctx.set_zoom_factor(self.settings.ui_scale);
+        self.settings.save();
+    }
+
+    pub fn quality_changed(&mut self) {
+        self.resolver.reset(self.format().to_string());
+        if let Some(u) = self.upcoming.take() {
+            u.cancel();
+        }
+        self.settings.save();
+    }
+
+    pub fn load_ytdlp_info(&mut self) {
+        let Some(bin) = self.ytdlp.clone() else {
+            self.ytdlp_info = "not found".into();
+            return;
+        };
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let v = ytdlp::plain_command(&bin)
+                .arg("--version")
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_else(|e| e.to_string());
+            let _ = tx.send(Msg::YtdlpInfo(format!("{v}  ·  {}", bin.display())));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn update_ytdlp(&mut self) {
+        let Some(bin) = self.ytdlp.clone() else { return };
+        self.ytdlp_info = "updating…".into();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let out = ytdlp::plain_command(&bin).arg("-U").output();
+            let msg = match out {
+                Ok(o) => {
+                    let all = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+                    all.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("done").trim().to_string()
+                }
+                Err(e) => e.to_string(),
+            };
+            let _ = tx.send(Msg::YtdlpInfo(msg));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn is_fullscreen(&self) -> bool {
+        self.ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
+    }
+
+    pub fn toggle_fullscreen(&self) {
+        let fs = self.is_fullscreen();
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
+    }
+
     // ---------- per-frame ----------
 
     fn poll(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Search { req, result, source } if req == self.search_req => {
-                    self.searching = false;
-                    match result {
-                        Ok(t) => {
-                            if t.is_empty() {
-                                self.set_status("no results");
-                            } else if source != "YouTube Music" && source != "link" {
-                                self.set_status(format!("results from {source}"));
+                Msg::Search { req, result, source } => {
+                    let mut ids = vec![];
+                    let mut status = None;
+                    for v in self.all_views_mut() {
+                        if let View::Search(s) = v {
+                            if s.req == req {
+                                s.loading = false;
+                                match &result {
+                                    Ok(t) => {
+                                        s.songs = t.clone();
+                                        ids = t.iter().take(6).map(|t| t.id.clone()).collect();
+                                        if t.is_empty() {
+                                            status = Some("no results".to_string());
+                                        } else if source == "YouTube (yt-dlp)" {
+                                            status = Some(format!("results from {source}"));
+                                        }
+                                    }
+                                    Err(e) => status = Some(format!("search failed: {e}")),
+                                }
                             }
-                            self.results = t;
                         }
-                        Err(e) => self.set_status(format!("search failed: {e}")),
+                    }
+                    if let Some(s) = status {
+                        self.set_status(s);
+                    }
+                    // Have links ready for the top results.
+                    self.preload(&ids, false);
+                }
+                Msg::Albums { req, result } => {
+                    for v in self.all_views_mut() {
+                        if let View::Search(s) = v {
+                            if s.req == req {
+                                s.albums_loading = false;
+                                s.albums = result.clone().unwrap_or_default();
+                            }
+                        }
                     }
                 }
-                Msg::Picks { result, title } => {
-                    self.picks_loading = false;
-                    if let Ok(t) = result {
-                        self.picks = t;
-                        self.picks_title = title;
+                Msg::AlbumPage { id, result } => {
+                    let mut first_ids = vec![];
+                    for v in self.all_views_mut() {
+                        if let View::Album(a) = v {
+                            if a.album.browse_id == id {
+                                a.loading = false;
+                                match &result {
+                                    Ok((al, tracks)) => {
+                                        if !al.title.is_empty() {
+                                            a.album = al.clone();
+                                        }
+                                        a.tracks = tracks.clone();
+                                        first_ids = tracks.iter().take(3).map(|t| t.id.clone()).collect();
+                                    }
+                                    Err(e) => a.error = Some(e.clone()),
+                                }
+                            }
+                        }
+                    }
+                    self.preload(&first_ids, false);
+                }
+                Msg::Suggest { req, texts, songs, albums } if req == self.suggest.req => {
+                    self.suggest.texts = texts;
+                    self.suggest.songs = songs;
+                    self.suggest.albums = albums;
+                    let ids: Vec<String> = self.suggest.songs.iter().take(2).map(|t| t.id.clone()).collect();
+                    self.preload(&ids, false);
+                }
+                Msg::Recs { sections } => {
+                    self.recs_loading = false;
+                    if !sections.is_empty() {
+                        let ids: Vec<String> = sections.iter().filter_map(|s| s.tracks.first()).map(|t| t.id.clone()).collect();
+                        self.recs = sections;
+                        self.preload(&ids, false);
+                    }
+                }
+                Msg::Radio { after, tracks } => {
+                    let still_here = self.state == State::Idle && self.now.as_ref().is_some_and(|n| n.id == after);
+                    let recent: HashSet<&str> = self.lib.history.iter().take(20).map(|t| t.id.as_str()).collect();
+                    let fresh: Vec<Track> = tracks.into_iter().filter(|t| !recent.contains(t.id.as_str())).take(25).collect();
+                    if still_here && !fresh.is_empty() {
+                        let start = self.queue.len();
+                        self.queue.extend(fresh);
+                        self.play_at(self.queue.clone(), start);
+                        self.set_status("playing similar songs");
+                    } else if still_here {
+                        self.set_status("end of the queue");
                     }
                 }
                 Msg::Ready { req, track, result } if req == self.play_req => match result {
-                    Ok(src) => self.start_source(src),
+                    Ok((src, seekable)) => self.start_source(src, seekable),
                     Err(e) => {
                         self.state = State::Idle;
+                        self.resolver.forget(&track.id);
                         self.set_status(format!("couldn't play “{}”: {e}", track.title));
                     }
                 },
+                Msg::Seeked { req, rebuilt } => {
+                    if rebuilt {
+                        self.seekable = true;
+                    }
+                    if req == self.seek_req {
+                        self.pending_seek = None;
+                    }
+                }
                 Msg::Lyrics { id, lyrics } => {
                     self.lyrics.insert(id, LyricsState::Done(lyrics));
                 }
-                Msg::Saved { result } => match result {
-                    Ok(p) => self.set_status(format!("saved to {}", p.display())),
+                Msg::Saved { track, result } => match result {
+                    Ok(p) => {
+                        self.lib.add_download(&track, p);
+                        self.lib.save();
+                        self.set_status(format!("downloaded “{}” — it's under Downloads", track.title));
+                    }
                     Err(e) => self.set_status(format!("download failed: {e}")),
                 },
+                Msg::YtdlpInfo(s) => self.ytdlp_info = s,
                 _ => {} // stale response from an older request
             }
         }
 
+        self.maybe_suggest();
+
         if self.state == State::Playing {
-            if let Some(a) = &self.audio {
-                if a.player.empty() {
-                    self.on_track_end();
-                }
+            let ended = self.audio.as_ref().is_some_and(|a| a.player.empty());
+            if ended && self.pending_seek.is_none() {
+                self.on_track_end();
             }
             self.stream_ahead();
         }
-
-        // Covers we no longer need can go.
-        if self.started.elapsed().as_secs() % 30 == 0 {
-            let mut keep: HashSet<String> = HashSet::new();
-            for t in self.results.iter().chain(&self.picks).chain(&self.queue).chain(&self.lib.history).chain(&self.lib.liked) {
-                keep.insert(t.id.clone());
+        if let Some((_, at)) = self.pending_seek {
+            if at.elapsed() > Duration::from_secs(3) {
+                self.pending_seek = None;
             }
-            self.art.trim(&keep);
         }
     }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.frames += 1;
         self.poll();
-        ui::draw(self, ui);
-        if self.state != State::Idle || self.searching || self.picks_loading {
-            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        // Draw the UI; if a bug panics while drawing, keep the app alive and
+        // say so instead of crashing.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ui::draw(self, ui)));
+        if let Err(e) = res {
+            let msg = e
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_else(|| "unknown error".into());
+            self.set_status(format!("something went wrong: {msg}"));
+        }
+        if self.frames == 2 {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
+        let busy = self.state != State::Idle
+            || self.recs_loading
+            || self.suggest.typed_at.is_some()
+            || self.scrub.is_some()
+            || self.pending_seek.is_some()
+            || matches!(&self.view, View::Search(s) if s.loading || s.albums_loading)
+            || matches!(&self.view, View::Album(a) if a.loading);
+        if busy || self.frames < 4 {
+            ui.ctx().request_repaint_after(Duration::from_millis(40));
         }
     }
 
@@ -678,8 +1285,128 @@ impl eframe::App for App {
     }
 }
 
-/// YouTube Music search, falling back to plain YouTube via yt-dlp.
-fn search_any(q: &str, ytdlp: Option<&std::path::Path>) -> (Result<Vec<Track>, String>, &'static str) {
+/// Note how long it took from pressing play to sound (debug builds only).
+fn log_timing(d: Duration) {
+    if cfg!(debug_assertions) {
+        eprintln!("[tunebox] time to first audio: {:.2}s", d.as_secs_f32());
+    }
+}
+
+/// Recommendations: song radios for your recent and liked songs, mixed so no
+/// artist dominates and songs you just heard are left out.
+fn build_recs(
+    history: &[Track],
+    liked: &[Track],
+    ytdlp: Option<&std::path::Path>,
+    source: settings::SearchSource,
+) -> Vec<RecSection> {
+    // Seeds: the last few distinct songs you played, plus a few liked ones.
+    let mut seeds: Vec<Track> = Vec::new();
+    for t in history.iter().filter(|t| !t.id.starts_with("file:")) {
+        if seeds.len() >= 3 {
+            break;
+        }
+        if !seeds.iter().any(|s| s.id == t.id || (s.artist == t.artist && !t.artist.is_empty())) {
+            seeds.push(t.clone());
+        }
+    }
+    let mut liked_seeds: Vec<Track> = liked.iter().filter(|t| !seeds.iter().any(|s| s.id == t.id)).cloned().collect();
+    fastrand::shuffle(&mut liked_seeds);
+    liked_seeds.truncate(3);
+
+    // Fetch all radios at once.
+    let all_seeds: Vec<Track> = seeds.iter().chain(&liked_seeds).cloned().collect();
+    let handles: Vec<_> = all_seeds
+        .iter()
+        .map(|s| {
+            let id = s.id.clone();
+            std::thread::spawn(move || ytmusic::radio(&id).unwrap_or_default())
+        })
+        .collect();
+    let radios: Vec<Vec<Track>> = handles.into_iter().map(|h| h.join().unwrap_or_default()).collect();
+    let (recent_radios, liked_radios) = radios.split_at(seeds.len().min(radios.len()));
+
+    let heard: HashSet<String> = history.iter().take(25).map(|t| t.id.clone()).collect();
+    let mix = |lists: &[Vec<Track>], skip: &HashSet<String>, n: usize| -> Vec<Track> {
+        let mut out: Vec<Track> = Vec::new();
+        let mut per_artist: HashMap<String, usize> = HashMap::new();
+        let longest = lists.iter().map(Vec::len).max().unwrap_or(0);
+        for i in 0..longest {
+            for l in lists {
+                let Some(t) = l.get(i) else { continue };
+                if out.len() >= n {
+                    return out;
+                }
+                let a = per_artist.entry(t.artist.to_lowercase()).or_default();
+                if skip.contains(&t.id) || *a >= 2 || out.iter().any(|o| o.id == t.id) {
+                    continue;
+                }
+                *a += 1;
+                out.push(t.clone());
+            }
+        }
+        out
+    };
+
+    let mut sections = Vec::new();
+    let mixed = mix(&radios, &heard, 12);
+    let mut used: HashSet<String> = heard.clone();
+    used.extend(mixed.iter().map(|t| t.id.clone()));
+    if !mixed.is_empty() {
+        sections.push(RecSection {
+            title: "Mixed for you".into(),
+            subtitle: "based on what you've been playing".into(),
+            tracks: mixed,
+        });
+    }
+    if let (Some(seed), Some(r)) = (seeds.first(), recent_radios.first()) {
+        let because = mix(std::slice::from_ref(r), &used, 12);
+        used.extend(because.iter().map(|t| t.id.clone()));
+        if !because.is_empty() {
+            sections.push(RecSection {
+                title: format!("Because you played {}", seed.title),
+                subtitle: seed.artist.clone(),
+                tracks: because,
+            });
+        }
+    }
+    if !liked_radios.is_empty() {
+        let fl = mix(liked_radios, &used, 12);
+        if !fl.is_empty() {
+            sections.push(RecSection { title: "From your likes".into(), subtitle: "similar to songs you liked".into(), tracks: fl });
+        }
+    }
+
+    // Nothing played yet, or the radio didn't answer: fall back to search.
+    if sections.is_empty() {
+        let (q, title) = match history.first() {
+            Some(t) if !t.artist.is_empty() => (format!("{} songs", t.artist), format!("More like {}", t.artist)),
+            _ => ("top hits this week".to_string(), "Start here".to_string()),
+        };
+        if let (Ok(t), _) = search_any(&q, ytdlp, source) {
+            if !t.is_empty() {
+                sections.push(RecSection { title, subtitle: String::new(), tracks: t.into_iter().take(12).collect() });
+            }
+        }
+    }
+    sections
+}
+
+/// Song search with the chosen source, falling back to the other.
+fn search_any(
+    q: &str,
+    ytdlp: Option<&std::path::Path>,
+    source: settings::SearchSource,
+) -> (Result<Vec<Track>, String>, &'static str) {
+    if source == settings::SearchSource::YouTube {
+        if let Some(bin) = ytdlp {
+            if let Ok(t) = ytdlp::search(bin, q, 25) {
+                if !t.is_empty() {
+                    return (Ok(t), "YouTube (yt-dlp)");
+                }
+            }
+        }
+    }
     match ytmusic::search(q) {
         Ok(t) if !t.is_empty() => (Ok(t), "YouTube Music"),
         first => {
@@ -700,33 +1427,37 @@ fn search_any(q: &str, ytdlp: Option<&std::path::Path>) -> (Result<Vec<Track>, S
 
 /// Wait for the first bytes and open a decoder that plays while the rest arrives.
 fn open_streaming(s: &Arc<Stream>) -> Result<BoxSource, String> {
-    if !s.wait_for(160 * 1024, Duration::from_secs(90))? {
+    // ~64 KB is enough for the header and the first couple of seconds.
+    if !s.wait_for(64 * 1024, Duration::from_secs(90))? {
         return Err("cancelled".into());
     }
     if s.is_complete() {
         return open_complete(s);
     }
-    let dec = Decoder::builder()
-        .with_data(s.reader())
-        .with_seekable(false)
-        .with_hint("m4a")
-        .with_gapless(true)
-        .build();
-    match dec {
-        Ok(d) => Ok(Box::new(d)),
-        // Some files can't start early (header at the end): wait for all of it.
-        Err(_) => {
-            while !s.is_finished() {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            open_complete(s)
+    let build = || Decoder::builder().with_data(s.reader()).with_seekable(false).with_hint("m4a").with_gapless(true).build();
+    if let Ok(d) = build() {
+        return Ok(Box::new(d));
+    }
+    // Maybe it needs a little more first; worst case wait for the whole
+    // song (files with the header at the end).
+    if s.wait_for(320 * 1024, Duration::from_secs(60)).unwrap_or(false) {
+        if let Ok(d) = build() {
+            return Ok(Box::new(d));
         }
     }
+    let t0 = Instant::now();
+    while !s.is_finished() && t0.elapsed() < Duration::from_secs(120) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    open_complete(s)
 }
 
 /// Open a fully-arrived song as a normal, seekable source.
 fn open_complete(s: &Arc<Stream>) -> Result<BoxSource, String> {
     let len = s.len() as u64;
+    if len == 0 {
+        return Err(s.error().unwrap_or_else(|| "no audio received".into()));
+    }
     let d = Decoder::builder()
         .with_data(s.reader())
         .with_byte_len(len)

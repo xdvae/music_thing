@@ -12,6 +12,34 @@ pub struct Track {
     /// Cover image URL, if the search gave us one.
     #[serde(default)]
     pub thumbnail: Option<String>,
+    /// YouTube Music album page id ("MPREb_…"), when known.
+    #[serde(default)]
+    pub album_id: Option<String>,
+}
+
+/// An album in search results.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Album {
+    pub browse_id: String,
+    pub title: String,
+    pub artist: String,
+    /// "Album", "EP", "Single"…
+    pub kind: String,
+    pub year: String,
+    pub thumbnail: Option<String>,
+}
+
+impl Album {
+    pub fn cover_url(&self) -> String {
+        match &self.thumbnail {
+            Some(t) if t.contains("googleusercontent") => match t.rfind("=w") {
+                Some(i) => format!("{}=w240-h240-l90-rj", &t[..i]),
+                None => t.clone(),
+            },
+            Some(t) => t.clone(),
+            None => String::new(),
+        }
+    }
 }
 
 impl Track {

@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::resolve::Resolved;
 use crate::track::Track;
 use crate::ytdlp;
 
@@ -35,7 +36,7 @@ pub struct Stream {
 
 impl Stream {
     pub fn len(&self) -> usize {
-        self.data.lock().unwrap().len()
+        self.data.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
     pub fn is_complete(&self) -> bool {
         self.done.load(Ordering::Acquire) && !self.failed.load(Ordering::Acquire)
@@ -44,17 +45,17 @@ impl Stream {
         self.done.load(Ordering::Acquire)
     }
     pub fn error(&self) -> Option<String> {
-        self.error.lock().unwrap().clone()
+        self.error.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
     /// A copy of the whole song (only once it's complete), for "download".
     pub fn bytes(&self) -> Option<Vec<u8>> {
-        self.is_complete().then(|| self.data.lock().unwrap().clone())
+        self.is_complete().then(|| self.data.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
     /// Stop yt-dlp and wake up any reader so it ends.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
-        for mut c in self.children.lock().unwrap().drain(..) {
+        for mut c in self.children.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -70,7 +71,7 @@ impl Stream {
     /// `Ok(false)` = cancelled.
     pub fn wait_for(&self, min: usize, timeout: Duration) -> Result<bool, String> {
         let deadline = Instant::now() + timeout;
-        let mut data = self.data.lock().unwrap();
+        let mut data = self.data.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if self.cancelled.load(Ordering::Acquire) {
                 return Ok(false);
@@ -94,7 +95,7 @@ impl Stream {
 
     fn finish(&self, error: Option<String>) {
         if let Some(e) = error {
-            *self.error.lock().unwrap() = Some(e);
+            *self.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
             self.failed.store(true, Ordering::Release);
         }
         self.done.store(true, Ordering::Release);
@@ -118,7 +119,7 @@ impl MemReader {
 impl Read for MemReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut stall = Duration::ZERO;
-        let mut data = self.s.data.lock().unwrap();
+        let mut data = self.s.data.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if self.s.cancelled.load(Ordering::Acquire) {
                 return Ok(0);
@@ -167,23 +168,15 @@ impl Seek for MemReader {
 /// Asks yt-dlp for AAC/.m4a (rodio decodes that natively). If a video has no
 /// such format and ffmpeg is installed, yt-dlp's best audio is piped through
 /// ffmpeg and turned into mp3 on the fly.
-pub fn start(bin: &Path, track: &Track) -> Result<Arc<Stream>, String> {
-    let s = Arc::new(Stream {
-        track_id: track.id.clone(),
-        data: Mutex::new(Vec::with_capacity(6 << 20)),
-        grew: Condvar::new(),
-        done: AtomicBool::new(false),
-        failed: AtomicBool::new(false),
-        cancelled: AtomicBool::new(false),
-        error: Mutex::new(None),
-        children: Mutex::new(Vec::new()),
-    });
+pub fn start(bin: &Path, track: &Track, format: &str) -> Result<Arc<Stream>, String> {
+    let s = new_stream(&track.id);
+    let format = format.to_string();
 
     let bin = bin.to_path_buf();
     let url = track.watch_url();
     let st = s.clone();
     std::thread::spawn(move || {
-        let first = pump(&st, ytdlp_cmd(&bin, &url, "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]"), None);
+        let first = pump(&st, ytdlp_cmd(&bin, &url, &format), None);
         let err = match first {
             Ok(()) => None,
             // Nothing arrived and it wasn't us cancelling: try the ffmpeg route.
@@ -206,6 +199,114 @@ pub fn start(bin: &Path, track: &Track) -> Result<Arc<Stream>, String> {
     Ok(s)
 }
 
+/// Start streaming from a link that was looked up in advance (fast path).
+/// The audio comes straight from YouTube's servers in chunks; if that fails
+/// before any audio arrived, it falls back to the yt-dlp pipe.
+pub fn start_direct(bin: Option<&Path>, track: &Track, link: Resolved, format: &str) -> Arc<Stream> {
+    let s = new_stream(&track.id);
+    let st = s.clone();
+    let bin = bin.map(Path::to_path_buf);
+    let url = track.watch_url();
+    let format = format.to_string();
+    std::thread::spawn(move || {
+        let result = fetch_direct(&st, &link);
+        let err = match result {
+            Ok(()) => None,
+            Err(_) if st.cancelled.load(Ordering::Acquire) => Some("cancelled".to_string()),
+            Err(e) if st.len() == 0 => match &bin {
+                // The link didn't work (expired, blocked…): do it the slow way.
+                Some(b) => pump(&st, ytdlp_cmd(b, &url, &format), None).err().map(|e2| format!("{e} / {e2}")),
+                None => Some(e),
+            },
+            Err(e) => Some(e),
+        };
+        st.finish(err);
+    });
+    s
+}
+
+/// Download the audio in ranges: a small first piece so playback starts at
+/// once, then bigger ones. (YouTube slows down single huge requests.)
+fn fetch_direct(s: &Arc<Stream>, link: &Resolved) -> Result<(), String> {
+    let agent = crate::net::media_agent();
+    let mut offset: u64 = 0;
+    let mut chunk: u64 = 192 * 1024;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut retries = 0;
+    loop {
+        if s.cancelled.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
+        if let Some(size) = link.size {
+            if offset >= size {
+                return Ok(());
+            }
+        }
+        let end = offset + chunk - 1;
+        let sep = if link.url.contains('?') { '&' } else { '?' };
+        let url = format!("{}{sep}range={offset}-{end}", link.url);
+        let mut req = agent.get(&url);
+        for (k, v) in &link.headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        let got_before = offset;
+        let res = req.call().map_err(|e| e.to_string()).and_then(|mut resp| {
+            let mut reader = resp.body_mut().with_config().limit(u64::MAX).reader();
+            loop {
+                if s.cancelled.load(Ordering::Acquire) {
+                    return Err("cancelled".into());
+                }
+                match reader.read(&mut buf) {
+                    Ok(0) => return Ok(()),
+                    Ok(n) => {
+                        s.data.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&buf[..n]);
+                        s.grew.notify_all();
+                        offset += n as u64;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+        });
+        match res {
+            Ok(()) => {
+                let got = offset - got_before;
+                retries = 0;
+                // The server sent more than we asked for: it ignored the
+                // range and sent the whole file.
+                if got > chunk {
+                    return Ok(());
+                }
+                // A short piece means we reached the end.
+                if got < chunk {
+                    return if offset > 0 { Ok(()) } else { Err("empty response".into()) };
+                }
+                chunk = (chunk * 4).min(2 * 1024 * 1024);
+            }
+            Err(e) => {
+                retries += 1;
+                if retries > 3 || offset == 0 {
+                    return Err(e);
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        }
+    }
+}
+
+fn new_stream(id: &str) -> Arc<Stream> {
+    Arc::new(Stream {
+        track_id: id.to_string(),
+        data: Mutex::new(Vec::with_capacity(6 << 20)),
+        grew: Condvar::new(),
+        done: AtomicBool::new(false),
+        failed: AtomicBool::new(false),
+        cancelled: AtomicBool::new(false),
+        error: Mutex::new(None),
+        children: Mutex::new(Vec::new()),
+    })
+}
+
 fn ytdlp_cmd(bin: &Path, url: &str, format: &str) -> Command {
     let mut cmd = ytdlp::base_command(bin);
     cmd.args(["-f", format, "--fixup", "never", "-o", "-", "--"]).arg(url);
@@ -221,7 +322,7 @@ fn pump(s: &Arc<Stream>, mut ytdlp: Command, ffmpeg: Option<Command>) -> Result<
 
     match ffmpeg {
         None => {
-            s.children.lock().unwrap().push(yt);
+            s.children.lock().unwrap_or_else(|e| e.into_inner()).push(yt);
             copy_into(s, Box::new(yt_out), yt_err, None)
         }
         Some(mut ff) => {
@@ -235,7 +336,7 @@ fn pump(s: &Arc<Stream>, mut ytdlp: Command, ffmpeg: Option<Command>) -> Result<
             };
             let ff_err = collect_stderr(f.stderr.take());
             let out = f.stdout.take().unwrap();
-            s.children.lock().unwrap().extend([yt, f]);
+            s.children.lock().unwrap_or_else(|e| e.into_inner()).extend([yt, f]);
             copy_into(s, Box::new(out), yt_err, Some(ff_err))
         }
     }
@@ -255,7 +356,7 @@ fn copy_into(
         match out.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                s.data.lock().unwrap().extend_from_slice(&chunk[..n]);
+                s.data.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n]);
                 s.grew.notify_all();
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -267,12 +368,12 @@ fn copy_into(
     }
     // Wait for the processes and check how they ended.
     let mut ok = true;
-    for c in s.children.lock().unwrap().iter_mut() {
+    for c in s.children.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
         if let Ok(st) = c.wait() {
             ok &= st.success();
         }
     }
-    s.children.lock().unwrap().clear();
+    s.children.lock().unwrap_or_else(|e| e.into_inner()).clear();
     if ok && s.len() > 0 {
         return Ok(());
     }
@@ -280,8 +381,8 @@ fn copy_into(
     std::thread::sleep(Duration::from_millis(50));
     let text = format!(
         "{}\n{}",
-        yt_err.lock().unwrap(),
-        ff_err.map(|e| e.lock().unwrap().clone()).unwrap_or_default()
+        yt_err.lock().unwrap_or_else(|e| e.into_inner()),
+        ff_err.map(|e| e.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap_or_default()
     );
     Err(ytdlp::last_error_line(&text))
 }
@@ -293,7 +394,7 @@ fn collect_stderr(e: Option<impl Read + Send + 'static>) -> Arc<Mutex<String>> {
         std::thread::spawn(move || {
             let mut s = String::new();
             let _ = e.read_to_string(&mut s);
-            *b.lock().unwrap() = s;
+            *b.lock().unwrap_or_else(|e| e.into_inner()) = s;
         });
     }
     buf
@@ -324,7 +425,7 @@ mod tests {
         let t = std::thread::spawn(move || {
             for i in 0..5u8 {
                 std::thread::sleep(Duration::from_millis(20));
-                w.data.lock().unwrap().extend_from_slice(&[i; 100]);
+                w.data.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&[i; 100]);
                 w.grew.notify_all();
             }
             w.finish(None);

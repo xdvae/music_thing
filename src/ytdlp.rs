@@ -144,9 +144,44 @@ fn parse_flat_search(v: &Value) -> Vec<Track> {
                 .and_then(|t| t.get("url"))
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            Some(Track { id, title, artist, album: None, duration_secs, thumbnail })
+            Some(Track { id, title, artist, album: None, duration_secs, thumbnail, album_id: None })
         })
         .collect()
+}
+
+/// Album songs through yt-dlp (fallback when the YT Music page can't be read).
+pub fn album(bin: &Path, browse_id: &str) -> Result<(crate::track::Album, Vec<Track>), String> {
+    let mut cmd = base_command(bin);
+    cmd.args(["--flat-playlist", "-J", "--"])
+        .arg(format!("https://music.youtube.com/browse/{browse_id}"));
+    let json = run(cmd)?;
+    let v: Value = serde_json::from_str(&json).map_err(|e| format!("bad yt-dlp output: {e}"))?;
+    let title = v.get("title").and_then(Value::as_str).unwrap_or("").trim_start_matches("Album - ").to_string();
+    let artist = ["channel", "uploader", "artist"]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
+    let mut tracks = parse_flat_search(&v);
+    for t in &mut tracks {
+        if t.artist.is_empty() || t.artist == "NA" {
+            t.artist = artist.clone();
+        }
+        t.album = Some(title.clone());
+        t.album_id = Some(browse_id.to_string());
+    }
+    if tracks.is_empty() {
+        return Err("no songs found".into());
+    }
+    let album = crate::track::Album {
+        browse_id: browse_id.to_string(),
+        title,
+        artist,
+        kind: "Album".into(),
+        year: String::new(),
+        thumbnail: None,
+    };
+    Ok((album, tracks))
 }
 
 /// Pull an 11-character video id out of a YouTube / YT Music link.
@@ -191,6 +226,7 @@ pub fn lookup(bin: &Path, id: &str) -> Result<Track, String> {
         album: clean(f.get(3)),
         duration_secs: clean(f.get(2)).and_then(|d| d.parse::<f64>().ok()).map(|d| d as u64),
         thumbnail: None,
+        album_id: None,
     })
 }
 
@@ -281,6 +317,7 @@ mod tests {
             album: None,
             duration_secs: None,
             thumbnail: None,
+            album_id: None,
         };
         assert_eq!(file_stem(&t), "AC DC - What Why Now");
     }

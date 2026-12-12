@@ -20,6 +20,26 @@ pub const MUTED: Color32 = Color32::from_rgb(0x8c, 0x8c, 0x8a);
 pub const DIM: Color32 = Color32::from_rgb(0x50, 0x50, 0x50);
 pub const FAINT: Color32 = Color32::from_rgb(0x34, 0x34, 0x34);
 pub const RED: Color32 = Color32::from_rgb(0xff, 0x5a, 0x4e);
+
+/// Accent colours to pick from in settings.
+pub const ACCENTS: &[(&str, Color32)] = &[
+    ("coral", Color32::from_rgb(0xff, 0x5a, 0x4e)),
+    ("electric", Color32::from_rgb(0x5b, 0x6c, 0xff)),
+    ("mint", Color32::from_rgb(0x4f, 0xd6, 0xa0)),
+    ("pink", Color32::from_rgb(0xff, 0x86, 0xc4)),
+    ("amber", Color32::from_rgb(0xff, 0xb0, 0x3b)),
+    ("white", Color32::from_rgb(0xf2, 0xf2, 0xf0)),
+];
+static ACCENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_accent(i: usize) {
+    ACCENT.store(i.min(ACCENTS.len() - 1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The app's accent colour (the "/" in search, playing song, progress bar…).
+pub fn accent() -> Color32 {
+    ACCENTS[ACCENT.load(std::sync::atomic::Ordering::Relaxed).min(ACCENTS.len() - 1)].1
+}
 pub const NP_LEFT: Color32 = Color32::from_rgb(0x22, 0x22, 0x22);
 pub const NP_RIGHT: Color32 = Color32::from_rgb(0x11, 0x11, 0x11);
 
@@ -156,6 +176,21 @@ pub fn style(ctx: &egui::Context) {
         s.spacing.scroll.bar_width = 6.0;
         s.spacing.scroll.floating = true;
         s.interaction.selectable_labels = false;
+        use egui::TextStyle;
+        s.text_styles = [
+            (TextStyle::Body, f(14.0, Fam::Body)),
+            (TextStyle::Button, f(14.0, Fam::Body)),
+            (TextStyle::Small, f(11.5, Fam::Mono)),
+            (TextStyle::Monospace, f(13.0, Fam::Mono)),
+            (TextStyle::Heading, f(20.0, Fam::Display)),
+        ]
+        .into();
+        s.spacing.menu_margin = egui::Margin::same(6);
+        s.spacing.button_padding = egui::vec2(10.0, 4.0);
+        s.visuals.menu_corner_radius = egui::CornerRadius::same(8);
+        s.visuals.window_stroke = Stroke::new(1.0, LINE);
+        s.visuals.widgets.hovered.weak_bg_fill = CARD_HI;
+        s.visuals.widgets.hovered.bg_fill = CARD_HI;
     });
 }
 

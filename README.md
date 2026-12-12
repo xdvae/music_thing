@@ -4,14 +4,17 @@ A small desktop music player in Rust, for Windows and Linux. Search YouTube Musi
 
 ## Features
 
-- **Streams songs, saves nothing.** Audio goes from yt-dlp straight into memory and starts playing after the first ~150 KB. When the song ends it's dropped. The next song in the queue starts loading in memory early so tracks change without a gap.
-- **Download only when you ask.** The `[ v save ]` button on the Now Playing screen saves the song to `Downloads/tunebox/`.
-- **ASCII covers.** Each song's cover image becomes coloured characters (` .:-=+*x#%@`). The background turns into empty space and the subject into dense characters. Songs without a cover get a pattern generated from their id.
-- Home: last played, *jump back in*, and more from the artist you played last.
-- Search: YouTube Music search (songs, with artist/album/length). You can also paste a YouTube link.
-- Library: liked songs and recently played, saved in a small JSON file (no audio).
-- Now Playing: big poster layout, a visualizer that reacts to the music, up next, and lyrics (synced when [LRCLIB](https://lrclib.net) has them).
-- Shuffle, repeat (all / one), seek (once the song has fully loaded), volume (drag or scroll).
+- **Instant play.** In the background, tunebox looks up the direct audio links of songs you're likely to play next: top search results, whatever you hover, the next song in the queue. When you press play, the audio comes straight from YouTube's servers and starts in well under a second. Songs that weren't looked up yet still stream through yt-dlp.
+- **Streams songs, saves nothing.** Audio is held in memory while it plays. The next song in the queue starts loading early so tracks change without a gap.
+- **Downloads only when you ask.** Use `[ v save ]` in the player or right-click → Download. Downloaded songs show up under **Downloads** and play offline.
+- **ASCII covers** in colour, with five character styles (classic, blocks, dots, binary, lines).
+- **Home recommendations** come from YouTube Music's song radio, seeded with what you've played and liked: *Mixed for you*, *Because you played …* and *From your likes*. When the queue ends, similar songs keep playing (you can turn that off).
+- **Search** shows suggestions as you type (YouTube Music suggestions plus matches from your own library), song and album results, and accepts pasted YouTube links.
+- **Album pages:** click an album name anywhere, or use the Albums tab in search.
+- **Right-click any song** for play, play next, add to queue, like, download, go to album, search artist and copy link.
+- **Now Playing:** poster layout, visualizer, volume, up next, and lyrics. Click any lyric line to jump to it.
+- **Settings:** skip length, volume step, audio quality, instant play, autoplay, accent colour, ASCII style, interface size, visualizer, start in full screen, search source, suggestions, download folder, clearing history and likes, and updating yt-dlp.
+- Full screen (`F11`), shuffle, repeat (all / one), and back/forward that remember each page's results.
 
 ### Keys
 
@@ -19,8 +22,11 @@ A small desktop music player in Rust, for Windows and Linux. Search YouTube Musi
 |---|---|
 | `/` | search |
 | `Space` | play / pause |
-| `←` `→` | seek 5 s |
-| `Esc` | leave Now Playing |
+| `←` `→` | skip 10 s (adjustable); hold to scrub |
+| `↑` `↓` | volume |
+| `F11` | full screen |
+| `Esc` | close / leave Now Playing |
+| mouse back / forward | go back / forward |
 
 ## How it works
 
@@ -34,7 +40,9 @@ play ─► yt-dlp -o -  (stdout) ─► stream.rs memory buffer ─► rodio de
 
 | File | What it does |
 |---|---|
-| `src/stream.rs` | Streams a song into memory. `MemReader` makes the decoder wait for bytes that haven't arrived yet. |
+| `src/stream.rs` | Streams a song into memory, either directly from a looked-up link or through yt-dlp. `MemReader` makes the decoder wait for bytes that haven't arrived yet. |
+| `src/resolve.rs` | Looks up direct audio links ahead of time, for instant play. |
+| `src/settings.rs` | Settings, saved to settings.json. |
 | `src/ytmusic.rs` | YouTube Music search, the same request the music.youtube.com page sends. |
 | `src/ytdlp.rs` | Runs yt-dlp. It handles YouTube's signatures, tokens and JS challenge. |
 | `src/art.rs` | Fetches covers and turns them into ASCII. |
