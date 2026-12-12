@@ -1,0 +1,23 @@
+[package]
+name = "tunebox"
+version = "0.1.0"
+edition = "2024"
+description = "A tiny desktop music player: search YouTube Music, play the audio."
+
+[dependencies]
+# GUI (OpenGL backend, works on Windows / X11 / Wayland)
+eframe = "0.38.0"
+# Audio output + decoding (m4a/AAC, mp3, flac, ogg, wav)
+rodio = "0.23.0"
+# HTTP for the YouTube Music (InnerTube) search request.
+# rustls with the `ring` provider avoids needing cmake/NASM on Windows.
+ureq = { version = "3.6.0", default-features = false, features = ["json", "gzip", "rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+directories = "6.0.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
