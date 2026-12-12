@@ -1,5 +1,7 @@
+use serde::{Deserialize, Serialize};
+
 /// One song in search results / the play queue.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Track {
     /// YouTube video id, e.g. "dQw4w9WgXcQ".
     pub id: String,
@@ -7,11 +9,29 @@ pub struct Track {
     pub artist: String,
     pub album: Option<String>,
     pub duration_secs: Option<u64>,
+    /// Cover image URL, if the search gave us one.
+    #[serde(default)]
+    pub thumbnail: Option<String>,
 }
 
 impl Track {
     pub fn watch_url(&self) -> String {
         format!("https://www.youtube.com/watch?v={}", self.id)
+    }
+
+    /// Cover image to turn into ASCII art: the search thumbnail at a bigger
+    /// size, or YouTube's own video thumbnail.
+    pub fn cover_url(&self) -> String {
+        if let Some(t) = &self.thumbnail {
+            // googleusercontent URLs end in "=w60-h60-..."; ask for a bigger one.
+            if t.contains("googleusercontent") {
+                if let Some(i) = t.rfind("=w") {
+                    return format!("{}=w240-h240-l90-rj", &t[..i]);
+                }
+            }
+            return t.clone();
+        }
+        format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", self.id)
     }
 }
 

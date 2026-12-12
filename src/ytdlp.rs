@@ -1,8 +1,7 @@
 //! Everything that shells out to yt-dlp.
 //!
 //! yt-dlp does the hard part of YouTube: deciphering stream signatures,
-//! PO tokens, the JS challenge, picking formats. We just ask it for an
-//! audio file and read the path it prints.
+//! PO tokens, the JS challenge, picking formats.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,18 +15,17 @@ const EXE: &str = "yt-dlp.exe";
 #[cfg(not(windows))]
 const EXE: &str = "yt-dlp";
 
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
+}
+
 /// Find yt-dlp: next to our own executable first (so you can ship them
 /// together), then on PATH.
 pub fn binary() -> Option<PathBuf> {
-    if let Ok(me) = std::env::current_exe() {
-        if let Some(dir) = me.parent() {
-            let local = dir.join(EXE);
-            if local.is_file() {
-                return Some(local);
-            }
-        }
+    if let Some(local) = exe_dir().map(|d| d.join(EXE)).filter(|p| p.is_file()) {
+        return Some(local);
     }
-    let ok = command_for(Path::new(EXE))
+    let ok = plain_command(Path::new(EXE))
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -38,7 +36,7 @@ pub fn binary() -> Option<PathBuf> {
 }
 
 pub fn ffmpeg_available() -> bool {
-    command_for(Path::new("ffmpeg"))
+    plain_command(Path::new("ffmpeg"))
         .arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -48,7 +46,7 @@ pub fn ffmpeg_available() -> bool {
 }
 
 /// A Command that won't flash a console window on Windows.
-fn command_for(bin: &Path) -> Command {
+pub fn plain_command(bin: &Path) -> Command {
     #[allow(unused_mut)]
     let mut cmd = Command::new(bin);
     #[cfg(windows)]
@@ -60,9 +58,9 @@ fn command_for(bin: &Path) -> Command {
     cmd
 }
 
-/// Base yt-dlp invocation with the flags we always want.
-fn base(bin: &Path) -> Command {
-    let mut cmd = command_for(bin);
+/// yt-dlp invocation with the flags we always want.
+pub fn base_command(bin: &Path) -> Command {
+    let mut cmd = plain_command(bin);
     cmd.args([
         "--no-warnings",
         "--no-playlist",
@@ -80,36 +78,39 @@ fn base(bin: &Path) -> Command {
         "ejs:github",
     ]);
     // If deno is shipped next to the app (portable Windows bundle), use it.
-    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
-        let deno = dir.join(if cfg!(windows) { "deno.exe" } else { "deno" });
-        if deno.is_file() {
-            cmd.arg("--js-runtimes").arg(format!("deno:{}", deno.display()));
-        }
+    if let Some(deno) = exe_dir()
+        .map(|d| d.join(if cfg!(windows) { "deno.exe" } else { "deno" }))
+        .filter(|p| p.is_file())
+    {
+        cmd.arg("--js-runtimes").arg(format!("deno:{}", deno.display()));
     }
     cmd.stdin(Stdio::null());
     cmd
 }
 
+/// The most useful line of yt-dlp's error output.
+pub fn last_error_line(err: &str) -> String {
+    err.lines()
+        .rev()
+        .find(|l| l.contains("ERROR"))
+        .or_else(|| err.lines().rev().find(|l| !l.trim().is_empty()))
+        .unwrap_or("yt-dlp failed")
+        .trim()
+        .trim_start_matches("ERROR: ")
+        .to_string()
+}
+
 fn run(mut cmd: Command) -> Result<String, String> {
     let out = cmd.output().map_err(|e| format!("couldn't run yt-dlp: {e}"))?;
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let line = err
-            .lines()
-            .rev()
-            .find(|l| l.contains("ERROR"))
-            .or_else(|| err.lines().rev().find(|l| !l.trim().is_empty()))
-            .unwrap_or("yt-dlp failed")
-            .trim()
-            .to_string();
-        return Err(line);
+        return Err(last_error_line(&String::from_utf8_lossy(&out.stderr)));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Fallback search: plain YouTube search through yt-dlp.
 pub fn search(bin: &Path, query: &str, limit: usize) -> Result<Vec<Track>, String> {
-    let mut cmd = base(bin);
+    let mut cmd = base_command(bin);
     cmd.args(["--flat-playlist", "-J", "--"])
         .arg(format!("ytsearch{limit}:{query}"));
     let json = run(cmd)?;
@@ -136,51 +137,100 @@ fn parse_flat_search(v: &Value) -> Vec<Track> {
                 .unwrap_or("")
                 .to_string();
             let duration_secs = e.get("duration").and_then(Value::as_f64).map(|d| d as u64);
-            Some(Track { id, title, artist, album: None, duration_secs })
+            let thumbnail = e
+                .get("thumbnails")
+                .and_then(Value::as_array)
+                .and_then(|a| a.last())
+                .and_then(|t| t.get("url"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            Some(Track { id, title, artist, album: None, duration_secs, thumbnail })
         })
         .collect()
 }
 
-/// If we already downloaded this track, return the file.
-pub fn cached(cache_dir: &Path, id: &str) -> Option<PathBuf> {
-    ["m4a", "mp3"]
-        .iter()
-        .map(|ext| cache_dir.join(format!("{id}.{ext}")))
-        .find(|p| p.is_file())
+/// Pull an 11-character video id out of a YouTube / YT Music link.
+pub fn video_id_from_link(s: &str) -> Option<String> {
+    let s = s.trim();
+    if !(s.contains("youtube.com") || s.contains("youtu.be")) {
+        return None;
+    }
+    let after = if let Some(i) = s.find("v=") {
+        &s[i + 2..]
+    } else if let Some(i) = s.find("youtu.be/") {
+        &s[i + 9..]
+    } else if let Some(i) = s.find("/shorts/") {
+        &s[i + 8..]
+    } else {
+        return None;
+    };
+    let id: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    (id.len() == 11).then_some(id)
 }
 
-/// Download a track's audio into `cache_dir` and return the file path.
-///
-/// We ask for AAC in an .m4a container because rodio can decode that
-/// without ffmpeg. If that format isn't offered and ffmpeg is installed,
-/// we let yt-dlp convert whatever it gets to mp3.
-pub fn download(bin: &Path, cache_dir: &Path, track: &Track) -> Result<PathBuf, String> {
-    if let Some(p) = cached(cache_dir, &track.id) {
-        return Ok(p);
-    }
-    std::fs::create_dir_all(cache_dir).map_err(|e| format!("cache dir: {e}"))?;
-    let template = cache_dir.join("%(id)s.%(ext)s");
+/// Look up one video's title / artist / length (for pasted links).
+pub fn lookup(bin: &Path, id: &str) -> Result<Track, String> {
+    let mut cmd = base_command(bin);
+    cmd.args(["--skip-download", "--print", "%(title)s\t%(artist,uploader)s\t%(duration)s\t%(album)s", "--"])
+        .arg(format!("https://www.youtube.com/watch?v={id}"));
+    let out = run(cmd)?;
+    let line = out.lines().find(|l| !l.trim().is_empty()).ok_or("no info")?;
+    let f: Vec<&str> = line.split('\t').collect();
+    let clean = |s: Option<&&str>| {
+        s.map(|v| v.trim())
+            .filter(|v| !v.is_empty() && *v != "NA")
+            .map(str::to_string)
+    };
+    Ok(Track {
+        id: id.to_string(),
+        title: clean(f.first()).unwrap_or_else(|| id.to_string()),
+        artist: clean(f.get(1)).unwrap_or_default(),
+        album: clean(f.get(3)),
+        duration_secs: clean(f.get(2)).and_then(|d| d.parse::<f64>().ok()).map(|d| d as u64),
+        thumbnail: None,
+    })
+}
+
+/// "Artist - Title" made safe as a file name on Windows and Linux.
+pub fn file_stem(track: &Track) -> String {
+    let raw = if track.artist.is_empty() {
+        track.title.clone()
+    } else {
+        format!("{} - {}", track.artist, track.title)
+    };
+    let s: String = raw
+        .chars()
+        .map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { ' ' } else { c })
+        .collect();
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let s: String = s.chars().take(120).collect();
+    let s = s.trim_end_matches(['.', ' ']).to_string();
+    if s.is_empty() { track.id.clone() } else { s }
+}
+
+/// Download a song into `dir` (the user pressed "download").
+pub fn download(bin: &Path, dir: &Path, track: &Track) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("folder: {e}"))?;
+    let template = dir.join(format!("{}.%(ext)s", file_stem(track).replace('%', "%%")));
 
     let attempt = |extra: &[&str]| -> Result<PathBuf, String> {
-        let mut cmd = base(bin);
+        let mut cmd = base_command(bin);
         cmd.args(extra)
             .arg("-o")
             .arg(&template)
             .args(["--print", "after_move:filepath", "--no-simulate", "--"])
             .arg(track.watch_url());
         let out = run(cmd)?;
-        let path = out
-            .lines()
+        out.lines()
             .rev()
             .map(str::trim)
             .find(|l| !l.is_empty())
             .map(PathBuf::from)
-            .ok_or("yt-dlp didn't say where it saved the file")?;
-        if path.is_file() {
-            Ok(path)
-        } else {
-            cached(cache_dir, &track.id).ok_or_else(|| "downloaded file not found".to_string())
-        }
+            .filter(|p| p.is_file())
+            .ok_or_else(|| "yt-dlp didn't say where it saved the file".to_string())
     };
 
     match attempt(&["-f", "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]"]) {
@@ -189,7 +239,7 @@ pub fn download(bin: &Path, cache_dir: &Path, track: &Track) -> Result<PathBuf, 
             attempt(&["-f", "bestaudio/best", "-x", "--audio-format", "mp3"])
                 .map_err(|second| format!("{first} / {second}"))
         }
-        Err(first) => Err(format!("{first} (installing ffmpeg may help)")),
+        Err(first) => Err(first),
     }
 }
 
@@ -210,5 +260,28 @@ mod tests {
         assert_eq!(t.len(), 1);
         assert_eq!(t[0].artist, "Rick Astley");
         assert_eq!(t[0].duration_secs, Some(213));
+    }
+
+    #[test]
+    fn ids_from_links() {
+        assert_eq!(
+            video_id_from_link("https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=x").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(video_id_from_link("https://youtu.be/dQw4w9WgXcQ?t=3").as_deref(), Some("dQw4w9WgXcQ"));
+        assert_eq!(video_id_from_link("never gonna"), None);
+    }
+
+    #[test]
+    fn safe_file_names() {
+        let t = Track {
+            id: "x".into(),
+            title: "What? / Why: \"Now\"".into(),
+            artist: "AC/DC".into(),
+            album: None,
+            duration_secs: None,
+            thumbnail: None,
+        };
+        assert_eq!(file_stem(&t), "AC DC - What Why Now");
     }
 }

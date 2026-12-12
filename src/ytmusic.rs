@@ -152,7 +152,15 @@ fn row_to_track(r: &Value) -> Option<Track> {
     let artist = parts.first().cloned().unwrap_or_default();
     let album = parts.get(1).cloned();
 
-    Some(Track { id, title, artist, album, duration_secs })
+    let thumbnail = r
+        .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+        .and_then(Value::as_array)
+        .and_then(|a| a.last())
+        .and_then(|t| t.get("url"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    Some(Track { id, title, artist, album, duration_secs, thumbnail })
 }
 
 #[cfg(test)]

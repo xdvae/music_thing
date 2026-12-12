@@ -1,76 +1,58 @@
-# TuneBox
+# tunebox
 
-A tiny desktop music player in Rust: search YouTube Music, click a song, it plays.
-Runs on Linux and Windows.
+A small desktop music player in Rust, for Windows and Linux. Search YouTube Music and the songs stream straight away. The whole UI is drawn in colourful ASCII: album covers, the progress bar, volume, the visualizer and the buttons.
+
+## Features
+
+- **Streams songs, saves nothing.** Audio goes from yt-dlp straight into memory and starts playing after the first ~150 KB. When the song ends it's dropped. The next song in the queue starts loading in memory early so tracks change without a gap.
+- **Download only when you ask.** The `[ v save ]` button on the Now Playing screen saves the song to `Downloads/tunebox/`.
+- **ASCII covers.** Each song's cover image becomes coloured characters (` .:-=+*x#%@`). The background turns into empty space and the subject into dense characters. Songs without a cover get a pattern generated from their id.
+- Home: last played, *jump back in*, and more from the artist you played last.
+- Search: YouTube Music search (songs, with artist/album/length). You can also paste a YouTube link.
+- Library: liked songs and recently played, saved in a small JSON file (no audio).
+- Now Playing: big poster layout, a visualizer that reacts to the music, up next, and lyrics (synced when [LRCLIB](https://lrclib.net) has them).
+- Shuffle, repeat (all / one), seek (once the song has fully loaded), volume (drag or scroll).
+
+### Keys
+
+| Key | |
+|---|---|
+| `/` | search |
+| `Space` | play / pause |
+| `←` `→` | seek 5 s |
+| `Esc` | leave Now Playing |
 
 ## How it works
 
-It borrows the two ideas behind the projects it's modelled on:
-
-| Piece | Inspired by | What it does here |
-|---|---|---|
-| **Search** | Mochy Music (talks to YouTube Music's private InnerTube API) | `src/ytmusic.rs` sends the same JSON request music.youtube.com's web app sends, with the "Songs" filter, and pulls title / artist / album / duration out of the reply. |
-| **Getting the audio** | yt-dlp | `src/ytdlp.rs` runs yt-dlp to download the song's audio (AAC `.m4a`) into a cache folder. yt-dlp handles YouTube's signatures, tokens and JS challenges, which change often. |
-| **Playback** | — | `rodio` (with the symphonia decoder) plays the file. No ffmpeg needed. |
-| **UI** | — | `egui` / `eframe`. |
-
-If the YouTube Music search fails, it falls back to a plain YouTube search through yt-dlp.
-
 ```
- search box ──► ytmusic.rs (InnerTube) ──► results list
-                   └─ on failure ─► yt-dlp "ytsearch"
- click song ──► yt-dlp downloads .m4a to cache ──► rodio plays it
+search box ─► ytmusic.rs (YouTube Music InnerTube API) ─► results
+                 └─ fails? ─► yt-dlp "ytsearch"
+
+play ─► yt-dlp -o -  (stdout) ─► stream.rs memory buffer ─► rodio decoder ─► speakers
+                                        └─ download button: write buffer to Downloads
 ```
 
-Songs are cached, so playing one again is instant. Cache folder:
-- Linux: `~/.cache/tunebox/audio/`
-- Windows: `%LOCALAPPDATA%\tunebox\cache\audio\`
+| File | What it does |
+|---|---|
+| `src/stream.rs` | Streams a song into memory. `MemReader` makes the decoder wait for bytes that haven't arrived yet. |
+| `src/ytmusic.rs` | YouTube Music search, the same request the music.youtube.com page sends. |
+| `src/ytdlp.rs` | Runs yt-dlp. It handles YouTube's signatures, tokens and JS challenge. |
+| `src/art.rs` | Fetches covers and turns them into ASCII. |
+| `src/ui.rs` | All the screens. |
+| `src/theme.rs` | Colours, the per-song colour pairs, fonts. |
+| `src/tap.rs` | Listens to the audio for the visualizer. |
+| `src/lyrics.rs` | LRCLIB lyrics. |
+| `src/store.rs` | Liked / history / volume. |
 
-## What you need
+## Getting it
 
-1. **Rust** (stable): https://rustup.rs
-2. **yt-dlp**, either on your PATH or placed next to the `tunebox` executable.
-   - Windows: download `yt-dlp.exe` from https://github.com/yt-dlp/yt-dlp/releases
-   - Linux: `pipx install "yt-dlp[default]"`, or download the `yt-dlp` binary from the same page
-3. **A JavaScript runtime for yt-dlp**: YouTube now needs one. Install **Deno** (https://deno.com); Node or Bun also work.
-4. **ffmpeg** (optional): only used if a song has no `.m4a` audio, to convert it to mp3.
+**Windows:** open the repo's **Actions** tab, pick the latest run, and download **TuneBox-Windows**. It has `tunebox.exe`, `yt-dlp.exe` and `deno.exe`. Keep the three files together and run `tunebox.exe`.
 
-Linux only, to build: ALSA headers.
-```bash
-# Debian/Ubuntu
-sudo apt install libasound2-dev pkg-config
-# Fedora
-sudo dnf install alsa-lib-devel
-# Arch
-sudo pacman -S alsa-lib
-```
-
-## Build & run
-
-```bash
-cargo run --release
-```
-
-The binary ends up in `target/release/tunebox` (or `tunebox.exe` on Windows).
-To share it, put `yt-dlp` / `yt-dlp.exe` in the same folder.
-
-## Using it
-
-- Type, press **Enter** → results
-- Click **▶** (or double-click a row) to play
-- **Space** = play/pause, ⏮ ⏭ = previous/next, drag the bar to seek
-- When a song ends, the next result plays
-
-## Ideas for next steps
-
-- Stream while downloading, so playback starts sooner
-- Download the next song in the background while the current one plays (gapless)
-- Album art: the InnerTube reply already has thumbnail URLs
-- Queue view, playlists, a library saved to disk
-- Lyrics (LRCLIB), media keys / MPRIS on Linux, SMTC on Windows
+**Build it yourself:** you need Rust. On Linux, also `libasound2-dev` / `alsa-lib-devel`. Run `cargo run --release`. You'll also need yt-dlp, plus Deno or Node (yt-dlp needs a JS runtime for YouTube), either on your PATH or next to the binary. `build-windows.bat` builds and bundles everything on Windows.
 
 ## Troubleshooting
 
-- **"yt-dlp not found"**: put it on PATH or next to the app.
-- **Songs won't load / "Sign in to confirm you're not a bot"**: update yt-dlp (`yt-dlp -U`) and make sure Deno is installed.
-- **Search says "results from YouTube (yt-dlp)"**: the YouTube Music request failed (the API changed or your network blocks it). Search still works, just without album info.
+- **Songs won't load:** update yt-dlp (`yt-dlp -U`) and make sure `deno.exe` is next to the app.
+- **Seeking says "still loading":** you can seek once the whole song is in memory, usually a few seconds after it starts.
+
+Fonts: Inter and JetBrains Mono (SIL Open Font License, see `assets/fonts`).
