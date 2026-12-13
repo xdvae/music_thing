@@ -4,7 +4,7 @@ A small desktop music player in Rust, for Windows and Linux. Search YouTube Musi
 
 ## Features
 
-- **Instant play.** In the background, tunebox looks up the direct audio links of songs you're likely to play next: top search results, whatever you hover, the next song in the queue. When you press play, the audio comes straight from YouTube's servers and starts in well under a second. Songs that weren't looked up yet still stream through yt-dlp.
+- **Instant play, like Mochy.** Songs are fetched the way Mochy does it (through NewPipe): tunebox asks YouTube for the stream as the Android YouTube app, which gives a direct audio link in one quick request, with no yt-dlp. yt-dlp is only a fallback and what the download button uses. On top of that, tunebox looks up the direct audio links of songs you're likely to play next: top search results, whatever you hover, the next song in the queue. When you press play, the audio comes straight from YouTube's servers and starts in well under a second. Songs that weren't looked up yet still stream through yt-dlp.
 - **Streams songs, saves nothing.** Audio is held in memory while it plays. The next song in the queue starts loading early so tracks change without a gap.
 - **Downloads only when you ask.** Use `[ v save ]` in the player or right-click → Download. Downloaded songs show up under **Downloads** and play offline.
 - **ASCII covers** in colour, with five character styles (classic, blocks, dots, binary, lines).
@@ -14,6 +14,7 @@ A small desktop music player in Rust, for Windows and Linux. Search YouTube Musi
 - **Right-click any song** for play, play next, add to queue, like, download, go to album, search artist and copy link.
 - **Now Playing:** poster layout, visualizer, volume, up next, and lyrics. Click any lyric line to jump to it.
 - **Settings:** skip length, volume step, audio quality, instant play, autoplay, accent colour, ASCII style, interface size, visualizer, start in full screen, search source, suggestions, download folder, clearing history and likes, and updating yt-dlp.
+- Picks up where you left off: the last song, queue and position come back when you reopen the app.
 - Full screen (`F11`), shuffle, repeat (all / one), and back/forward that remember each page's results.
 
 ### Keys
@@ -41,6 +42,7 @@ play ─► yt-dlp -o -  (stdout) ─► stream.rs memory buffer ─► rodio de
 | File | What it does |
 |---|---|
 | `src/stream.rs` | Streams a song into memory, either directly from a looked-up link or through yt-dlp. `MemReader` makes the decoder wait for bytes that haven't arrived yet. |
+| `src/innertube.rs` | Fast stream links from YouTube's Android client (the NewPipe/Mochy method). |
 | `src/resolve.rs` | Looks up direct audio links ahead of time, for instant play. |
 | `src/settings.rs` | Settings, saved to settings.json. |
 | `src/ytmusic.rs` | YouTube Music search, the same request the music.youtube.com page sends. |

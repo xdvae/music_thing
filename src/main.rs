@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod art;
+mod innertube;
 mod lyrics;
 mod net;
 mod resolve;
@@ -37,13 +38,14 @@ fn main() -> eframe::Result {
     store::remove_old_audio_cache();
     install_panic_log();
 
-    let s = Settings::load();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("tunebox")
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([980.0, 640.0])
-            .with_fullscreen(s.start_fullscreen)
+            .with_icon(Arc::new(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/icon-256.png")).unwrap_or_default(),
+            ))
             // Stay hidden until the first frame is drawn, so the window doesn't
             // flash blank and look like it "opens twice".
             .with_visible(false),
@@ -78,6 +80,7 @@ pub enum Msg {
     Suggest { req: u64, texts: Vec<String>, songs: Vec<Track>, albums: Vec<Album> },
     Recs { sections: Vec<RecSection> },
     Radio { after: String, tracks: Vec<Track> },
+    Similar { id: String, tracks: Vec<Track> },
     Ready { req: u64, track: Track, result: Result<(BoxSource, bool), String> },
     Seeked { req: u64, rebuilt: bool },
     Lyrics { id: String, lyrics: lyrics::Lyrics },
@@ -156,6 +159,14 @@ impl View {
             (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
         }
     }
+}
+
+/// What the Now Playing panel under the controls shows.
+#[derive(PartialEq, Clone, Copy)]
+pub enum NpTab {
+    Similar,
+    Queue,
+    Lyrics,
 }
 
 pub enum LyricsState {
@@ -246,7 +257,15 @@ pub struct App {
     pub play_started: Option<Instant>,
 
     pub lyrics: HashMap<String, LyricsState>,
-    pub show_lyrics: bool,
+    pub np_tab: NpTab,
+    /// "More like this" for each song (None = still loading).
+    pub similar: HashMap<String, Option<Vec<Track>>>,
+    /// Restored from last time: where to continue the song.
+    pub resume_at: Option<Duration>,
+    /// Waiting for the song to load enough to jump to `resume_at`.
+    pub resuming: Option<(Duration, Instant)>,
+    session_saved: Instant,
+    pub logo: Option<egui::TextureHandle>,
     pub ytdlp_info: String,
     pub confirm: Option<(&'static str, Instant)>,
 
@@ -331,7 +350,12 @@ impl App {
             scrub: None,
             play_started: None,
             lyrics: HashMap::new(),
-            show_lyrics: false,
+            np_tab: NpTab::Similar,
+            similar: HashMap::new(),
+            resume_at: None,
+            resuming: None,
+            session_saved: Instant::now(),
+            logo: load_logo(&cc.egui_ctx),
             ytdlp_info: String::new(),
             confirm: None,
             status,
@@ -341,11 +365,63 @@ impl App {
         };
         app.start_seeker();
         app.apply_volume();
+        app.restore_session();
         app.load_recs();
         // Get links ready for what's on the home screen.
         let ids: Vec<String> = app.lib.history.iter().take(4).map(|t| t.id.clone()).collect();
         app.preload(&ids, false);
         app
+    }
+
+    /// Pick up where you left off: last song, queue and position (paused).
+    fn restore_session(&mut self) {
+        let Some(sess) = self.lib.session.clone() else { return };
+        let Some(t) = sess.queue.get(sess.pos).cloned() else { return };
+        self.queue = sess.queue;
+        self.queue_pos = sess.pos;
+        self.duration = t.duration_secs.map(Duration::from_secs);
+        self.resume_at = (sess.position > 3.0).then(|| Duration::from_secs_f32(sess.position));
+        self.preload(&[t.id.clone()], true);
+        self.load_similar(&t);
+        self.now = Some(t);
+    }
+
+    fn save_session(&mut self) {
+        if self.now.is_none() || self.queue.is_empty() {
+            return;
+        }
+        let position = if self.state == State::Playing {
+            self.position().as_secs_f32()
+        } else {
+            self.resume_at.map(|d| d.as_secs_f32()).unwrap_or(0.0)
+        };
+        // Keep the saved queue a sensible size.
+        let start = self.queue_pos.saturating_sub(50);
+        let queue: Vec<Track> = self.queue.iter().skip(start).take(250).cloned().collect();
+        self.lib.session = Some(store::Session { queue, pos: self.queue_pos - start, position });
+        self.lib.save();
+        self.session_saved = Instant::now();
+    }
+
+    /// "More like this" for a song (YouTube Music's song radio).
+    pub fn load_similar(&mut self, t: &Track) {
+        if self.similar.contains_key(&t.id) || t.id.starts_with("file:") {
+            return;
+        }
+        self.similar.insert(t.id.clone(), None);
+        let (tx, ctx, id) = (self.tx.clone(), self.ctx.clone(), t.id.clone());
+        let (artist, ytdlp, source) = (t.artist.clone(), self.ytdlp.clone(), self.settings.search_source);
+        std::thread::spawn(move || {
+            let mut tracks = ytmusic::radio(&id).unwrap_or_default();
+            // No radio for this one: more from the same artist instead.
+            if tracks.is_empty() && !artist.is_empty() {
+                if let (Ok(t), _) = search_any(&format!("{artist} songs"), ytdlp.as_deref(), source) {
+                    tracks = t.into_iter().filter(|x| x.id != id).take(20).collect();
+                }
+            }
+            let _ = tx.send(Msg::Similar { id, tracks });
+            ctx.request_repaint();
+        });
     }
 
     fn next_req(&mut self) -> u64 {
@@ -656,6 +732,12 @@ impl App {
             self.set_status("yt-dlp not found — can't play");
             return;
         }
+        // Continuing the restored song? Then jump to where it was.
+        let resume = match (&self.now, self.resume_at.take()) {
+            (Some(n), Some(at)) if n.id == track.id && self.state == State::Idle => Some(at),
+            _ => None,
+        };
+        self.resuming = resume.map(|at| (at, Instant::now()));
         self.queue = queue;
         self.queue_pos = pos;
         self.play_req += 1;
@@ -676,9 +758,11 @@ impl App {
         self.lib.played(&track);
         self.lib.save();
         self.plays_since_recs += 1;
-        if self.show_lyrics {
+        if self.np_tab == NpTab::Lyrics {
             self.ensure_lyrics();
         }
+        self.load_similar(&track);
+        self.save_session();
 
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
 
@@ -754,9 +838,19 @@ impl App {
         }
         a.player.clear();
         a.player.append(Tap::new(src, self.levels.clone()));
-        a.player.play();
         self.seekable = seekable;
         self.state = State::Playing;
+        match self.resuming {
+            // A downloaded file can jump straight there.
+            Some((at, _)) if seekable => {
+                a.player.play();
+                self.resuming = None;
+                self.seek(at);
+            }
+            // Streaming: stay paused until enough is loaded to jump (see poll).
+            Some(_) => a.player.pause(),
+            None => a.player.play(),
+        }
         if let Some(t) = self.play_started.take() {
             log_timing(t.elapsed());
         }
@@ -767,6 +861,14 @@ impl App {
     }
 
     pub fn position(&self) -> Duration {
+        if let Some((to, _)) = self.resuming {
+            return to;
+        }
+        if self.state == State::Idle {
+            if let Some(r) = self.resume_at {
+                return r;
+            }
+        }
         if let Some((to, at)) = self.pending_seek {
             if at.elapsed() < Duration::from_secs(3) {
                 return to;
@@ -797,6 +899,7 @@ impl App {
 
     pub fn toggle_pause(&mut self) {
         match self.state {
+            State::Playing if self.resuming.is_some() => {}
             State::Playing => {
                 if let Some(a) = &self.audio {
                     if a.player.is_paused() {
@@ -901,6 +1004,19 @@ impl App {
         self.levels.clear();
         self.pending_seek = None;
         let Some(last) = self.now.clone() else { return };
+        if self.settings.autoplay_radio {
+            if let Some(Some(sim)) = self.similar.get(&last.id) {
+                let recent: HashSet<&str> = self.lib.history.iter().take(20).map(|t| t.id.as_str()).collect();
+                let fresh: Vec<Track> = sim.iter().filter(|t| !recent.contains(t.id.as_str())).take(25).cloned().collect();
+                if !fresh.is_empty() {
+                    let start = self.queue.len();
+                    self.queue.extend(fresh);
+                    self.play_at(self.queue.clone(), start);
+                    self.set_status("playing similar songs");
+                    return;
+                }
+            }
+        }
         if self.settings.autoplay_radio && self.radio_for.as_deref() != Some(&last.id) && !last.id.starts_with("file:") {
             self.radio_for = Some(last.id.clone());
             self.set_status("queue finished — finding similar songs…");
@@ -1223,14 +1339,47 @@ impl App {
                     Err(e) => self.set_status(format!("download failed: {e}")),
                 },
                 Msg::YtdlpInfo(s) => self.ytdlp_info = s,
+                Msg::Similar { id, tracks } => {
+                    let ids: Vec<String> = tracks.iter().take(2).map(|t| t.id.clone()).collect();
+                    self.similar.insert(id, Some(tracks));
+                    self.preload(&ids, false);
+                }
                 _ => {} // stale response from an older request
             }
         }
 
         self.maybe_suggest();
 
+        // Restored song: once it's in memory, jump to where it was and play.
+        if let Some((at, since)) = self.resuming {
+            if self.state == State::Playing {
+                let complete = self.current.as_ref().is_some_and(|s| s.is_complete());
+                if complete {
+                    self.resuming = None;
+                    if let Some(tx) = &self.seeker {
+                        if let Some(s) = self.current.clone() {
+                            self.seek_req += 1;
+                            let _ = tx.send(SeekCmd::Rebuild { req: self.seek_req, to: at, stream: s, paused: false });
+                            self.pending_seek = Some((at, Instant::now()));
+                        }
+                    }
+                } else if since.elapsed() > Duration::from_secs(15) {
+                    // Taking too long: just play from the start.
+                    self.resuming = None;
+                    if let Some(a) = &self.audio {
+                        a.player.play();
+                    }
+                }
+            } else if self.state == State::Idle {
+                self.resuming = None;
+            }
+        }
+        if self.state == State::Playing && self.session_saved.elapsed() > Duration::from_secs(10) {
+            self.save_session();
+        }
+
         if self.state == State::Playing {
-            let ended = self.audio.as_ref().is_some_and(|a| a.player.empty());
+            let ended = self.resuming.is_none() && self.audio.as_ref().is_some_and(|a| a.player.empty());
             if ended && self.pending_seek.is_none() {
                 self.on_track_end();
             }
@@ -1262,7 +1411,13 @@ impl eframe::App for App {
         if self.frames == 2 {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(true));
         }
+        // Going full screen only once the window is showing; doing it while
+        // hidden leaves Windows with a half-size "full screen" window.
+        if self.frames == 5 && self.settings.start_fullscreen {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+        }
         let busy = self.state != State::Idle
+            || self.frames < 8
             || self.recs_loading
             || self.suggest.typed_at.is_some()
             || self.scrub.is_some()
@@ -1275,6 +1430,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        self.save_session();
         if let Some(s) = self.current.take() {
             s.cancel();
         }
@@ -1283,6 +1439,14 @@ impl eframe::App for App {
         }
         self.lib.save();
     }
+}
+
+/// The headphones figure from the logo, for the sidebar.
+fn load_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let img = image::load_from_memory(include_bytes!("../assets/icon/mark-128.png")).ok()?.to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    let color = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+    Some(ctx.load_texture("logo", color, egui::TextureOptions::LINEAR))
 }
 
 /// Note how long it took from pressing play to sound (debug builds only).

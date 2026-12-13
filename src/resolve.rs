@@ -47,7 +47,7 @@ pub struct Resolver {
     format: Mutex<String>,
 }
 
-const BATCH: usize = 4;
+const BATCH: usize = 3;
 
 impl Resolver {
     pub fn new(bin: Option<PathBuf>, format: String) -> Arc<Self> {
@@ -57,9 +57,9 @@ impl Resolver {
             format: Mutex::new(format),
         });
         if let Some(bin) = bin {
-            // Two workers: one can chew through a batch of search results
-            // while the other picks up the song you just hovered.
-            for _ in 0..2 {
+            // A few workers: the fast lookup takes a few hundred ms, so
+            // these keep up with hovering and scrolling.
+            for _ in 0..3 {
                 let r2 = r.clone();
                 let bin = bin.clone();
                 std::thread::spawn(move || r2.worker(bin));
@@ -134,7 +134,21 @@ impl Resolver {
                 b
             };
             let format = self.format.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            self.run_batch(&bin, &batch, &format);
+            // Fast path first (one HTTP request per song, like Mochy);
+            // whatever fails goes through yt-dlp.
+            let data_saver = format.starts_with("worst");
+            let mut slow = Vec::new();
+            for id in &batch {
+                match crate::innertube::resolve(id, data_saver) {
+                    Ok(r) => {
+                        self.lock().ready.insert(id.clone(), r);
+                    }
+                    Err(_) => slow.push(id.clone()),
+                }
+            }
+            if !slow.is_empty() {
+                self.run_batch(&bin, &slow, &format);
+            }
             let mut g = self.lock();
             for id in &batch {
                 g.busy.remove(id);

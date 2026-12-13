@@ -171,11 +171,27 @@ impl Seek for MemReader {
 pub fn start(bin: &Path, track: &Track, format: &str) -> Result<Arc<Stream>, String> {
     let s = new_stream(&track.id);
     let format = format.to_string();
-
     let bin = bin.to_path_buf();
     let url = track.watch_url();
+    let id = track.id.clone();
     let st = s.clone();
     std::thread::spawn(move || {
+        // 1) The fast way: ask YouTube for the link directly (~0.3 s), then fetch it.
+        let fast = crate::innertube::resolve(&id, format.starts_with("worst")).and_then(|link| fetch_direct(&st, &link));
+        if fast.is_ok() {
+            st.finish(None);
+            return;
+        }
+        if st.cancelled.load(Ordering::Acquire) {
+            st.finish(Some("cancelled".into()));
+            return;
+        }
+        if st.len() > 0 {
+            // Got part of the song and then the connection broke.
+            st.finish(fast.err());
+            return;
+        }
+        // 2) The slow way: yt-dlp pipes the audio to us.
         let first = pump(&st, ytdlp_cmd(&bin, &url, &format), None);
         let err = match first {
             Ok(()) => None,

@@ -14,9 +14,19 @@ pub struct Download {
     pub path: PathBuf,
 }
 
+/// What was playing when the app closed.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Session {
+    pub queue: Vec<Track>,
+    pub pos: usize,
+    /// Seconds into the song.
+    pub position: f32,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Library {
+    pub session: Option<Session>,
     pub history: Vec<Track>,
     pub liked: Vec<Track>,
     pub downloads: Vec<Download>,
@@ -25,7 +35,7 @@ pub struct Library {
 
 impl Default for Library {
     fn default() -> Self {
-        Self { history: vec![], liked: vec![], downloads: vec![], volume: 0.75 }
+        Self { session: None, history: vec![], liked: vec![], downloads: vec![], volume: 0.75 }
     }
 }
 

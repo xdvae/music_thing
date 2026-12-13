@@ -45,6 +45,8 @@ pub struct Settings {
     pub ui_scale: f32,
     pub visualizer: bool,
     pub start_fullscreen: bool,
+    /// "← home" on the Now Playing screen: top-left corner (true) or player side.
+    pub np_back_left: bool,
     // search
     pub search_source: SearchSource,
     pub suggestions: bool,
@@ -65,6 +67,7 @@ impl Default for Settings {
             ui_scale: 1.0,
             visualizer: true,
             start_fullscreen: false,
+            np_back_left: true,
             search_source: SearchSource::YouTubeMusic,
             suggestions: true,
             download_dir: default_download_dir().display().to_string(),

@@ -12,7 +12,7 @@ use eframe::egui::{
 use crate::art;
 use crate::theme::{self as th, Fam, f, label, text, text_wrap};
 use crate::track::{Album, Track, fmt_clock};
-use crate::{AlbumView, App, LyricsState, Repeat, Scrub, SearchTab, State, View};
+use crate::{AlbumView, App, LyricsState, NpTab, Repeat, Scrub, SearchTab, State, View};
 
 const SIDEBAR_W: f32 = 232.0;
 const BAR_H: f32 = 88.0;
@@ -156,6 +156,11 @@ fn drag(ui: &Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::Debug) -> Resp
         ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
     r
+}
+
+/// The playing song's colour (falls back to the app accent).
+fn song_accent(app: &App) -> Color32 {
+    app.now.as_ref().map(|t| th::palette_for(&t.id).accent).unwrap_or_else(th::accent)
 }
 
 fn tip(ui: &Ui, resp: &Response, s: &str) {
@@ -420,8 +425,13 @@ fn sidebar(app: &mut App, ui: &mut Ui) {
     let painter = ui.painter().clone();
     painter.line_segment([rect.right_top(), rect.right_bottom()], Stroke::new(1.0, th::LINE));
 
-    let logo = Rect::from_min_size(rect.min + vec2(22.0, 28.0), vec2(38.0, 34.0));
-    art::paint(&painter, logo, None, 0, 11, th::accent(), &Fam::MonoMed.family());
+    let logo = Rect::from_min_size(rect.min + vec2(18.0, 24.0), vec2(42.0, 42.0));
+    match &app.logo {
+        Some(tex) => {
+            painter.image(tex.id(), logo, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        None => art::paint(&painter, logo, None, 0, 11, th::accent(), &Fam::MonoMed.family()),
+    }
     text(&painter, pos2(logo.right() + 10.0, logo.center().y), Align2::LEFT_CENTER, "tunebox", f(24.0, Fam::Display), th::TEXT, -0.8, None);
 
     let current = nav_of(&app.view);
@@ -828,7 +838,8 @@ fn hero_card(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, t: Option
     match t {
         Some(t) => {
             let playing = app.now.as_ref().is_some_and(|n| n.id == t.id);
-            let kicker = format!("{}  ·  {}", if playing { "now playing" } else { "last played" }, t.artist);
+            let kind = if playing && app.state != State::Idle { "now playing" } else if playing { "continue listening" } else { "last played" };
+            let kicker = format!("{kind}  ·  {}", t.artist);
             text(painter, pos2(x, r.top() + 30.0), Align2::LEFT_TOP, &kicker.to_uppercase(), f(11.5, Fam::MonoMed), pal.ink, 2.2, Some(text_w));
             let size = if t.title.chars().count() > 22 { 50.0 } else { 66.0 };
             let g = th::layout_wrap(painter, &t.title, f(size, Fam::Display), Color32::WHITE, -size * 0.045, text_w, 2, Some(size * 0.98));
@@ -846,9 +857,15 @@ fn hero_card(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, t: Option
                 if playing { app.toggle_pause() } else { app.play_at(vec![t.clone()], 0) }
             }
             let liked = app.lib.is_liked(&t.id);
-            let (br, clicked) = bracket(ui, painter, pos2(c.x + 46.0, c.y - 15.0), if liked { "✓ saved" } else { "+ save" }, pal.ink, false, "hero-save");
-            painter.rect_stroke(br.expand2(vec2(12.0, 6.0)), CornerRadius::ZERO, Stroke::new(1.0, pal.ink.gamma_multiply(0.8)), StrokeKind::Inside);
-            if clicked {
+            let label_s = if liked { "[ ✓ saved ]" } else { "[ + save ]" };
+            let font = f(12.5, Fam::MonoMed);
+            let size = th::measure(painter, label_s, font.clone(), 0.0) + vec2(28.0, 0.0);
+            let br = Rect::from_min_size(pos2(c.x + 44.0, c.y - 20.0), vec2(size.x, 40.0));
+            let resp = click(ui, br, "hero-save");
+            painter.rect_stroke(br, CornerRadius::same(2), Stroke::new(1.0, pal.ink.gamma_multiply(if resp.hovered() { 1.0 } else { 0.7 })), StrokeKind::Inside);
+            text(painter, br.center(), Align2::CENTER_CENTER, label_s, font, pal.ink, 0.0, None);
+            tip(ui, &resp, if liked { "remove from liked" } else { "add to liked songs" });
+            if resp.clicked() {
                 app.toggle_like(t);
             }
         }
@@ -1173,7 +1190,7 @@ fn choice(ui: &Ui, painter: &egui::Painter, right_center: Pos2, options: &[&str]
 fn settings_page(app: &mut App, ui: &mut Ui) {
     page_header(ui, "Settings", "changes save automatically");
     let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 1560.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 1640.0), Sense::hover());
     let painter = ui.painter_at(rect);
     let x0 = rect.left() + PAD;
     let right = rect.right() - PAD;
@@ -1269,6 +1286,11 @@ fn settings_page(app: &mut App, ui: &mut Ui) {
     let cy = row(&mut y, "Visualizer", "the ## bars on the now playing screen");
     if let Some(i) = choice(ui, &painter, pos2(right, cy), &["on", "off"], (!app.settings.visualizer) as usize, "viz") {
         app.settings.visualizer = i == 0;
+        changed = true;
+    }
+    let cy = row(&mut y, "Back button in the player", "where “← home” sits on the now playing screen");
+    if let Some(i) = choice(ui, &painter, pos2(right, cy), &["top-left corner", "player side"], (!app.settings.np_back_left) as usize, "npback") {
+        app.settings.np_back_left = i == 0;
         changed = true;
     }
     let cy = row(&mut y, "Start in full screen", "open tunebox full screen (F11 toggles any time)");
@@ -1381,7 +1403,8 @@ fn ascii_progress(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, size
 
     let mut job = egui::text::LayoutJob::default();
     let fmt = |c: Color32| egui::TextFormat { font_id: font.clone(), color: c, ..Default::default() };
-    let accent = if head { app.now.as_ref().map(|t| th::palette_for(&t.id).accent).unwrap_or(th::accent()) } else { th::accent() };
+    let _ = head;
+    let accent = song_accent(app);
     job.append(&"=".repeat(played), 0.0, fmt(accent));
     if head {
         job.append("o", 0.0, fmt(th::TEXT));
@@ -1425,10 +1448,21 @@ fn player_bar(app: &mut App, ui: &mut Ui) {
         let tw = (rect.width() * 0.22).min(250.0);
         let resp = click(ui, Rect::from_min_size(cov.min, vec2(56.0 + 14.0 + tw, 56.0)), "bar-np");
         cover_tile(app, &painter, cov, &t, None);
-        text(&painter, pos2(cov.right() + 14.0, cy - 2.0), Align2::LEFT_BOTTOM, &t.title, f(15.0, Fam::Display), th::TEXT, -0.2, Some(tw));
-        let sub = if app.state == State::Loading { "loading…".to_string() } else { t.artist.clone() };
-        text(&painter, pos2(cov.right() + 14.0, cy + 3.0), Align2::LEFT_TOP, &sub, f(13.0, Fam::Body), th::MUTED, 0.0, Some(tw));
-        if resp.clicked() {
+        let tr = text(&painter, pos2(cov.right() + 14.0, cy - 2.0), Align2::LEFT_BOTTOM, &t.title, f(15.0, Fam::Display), th::TEXT, -0.2, Some(tw));
+        let sub = if app.state == State::Loading || app.resuming.is_some() { "loading…".to_string() } else { t.artist.clone() };
+        let sr = text(&painter, pos2(cov.right() + 14.0, cy + 3.0), Align2::LEFT_TOP, &sub, f(13.0, Fam::Body), th::MUTED, 0.0, Some(tw));
+        // like, right after the title
+        let liked = app.lib.is_liked(&t.id);
+        let lx = tr.right().max(sr.right()) + 22.0;
+        let lr = Rect::from_center_size(pos2(lx, cy), vec2(30.0, 30.0));
+        let lresp = click(ui, lr, "bar-like");
+        let lc = if liked { song_accent(app) } else if lresp.hovered() { th::TEXT } else { th::MUTED };
+        text(&painter, lr.center(), Align2::CENTER_CENTER, if liked { "♥" } else { "♡" }, f(18.0, Fam::Body), lc, 0.0, None);
+        tip(ui, &lresp, if liked { "remove from liked" } else { "like" });
+        if lresp.clicked() {
+            app.toggle_like(&t);
+        }
+        if resp.clicked() && !lresp.clicked() && !lr.contains(resp.interact_pointer_pos().unwrap_or(Pos2::ZERO)) {
             app.now_view = true;
         }
         let q = app.queue.clone();
@@ -1440,6 +1474,11 @@ fn player_bar(app: &mut App, ui: &mut Ui) {
 
     let cx = rect.center().x;
     controls(app, ui, &painter, cx, cy - 12.0, 40.0, Color32::WHITE, Color32::BLACK, 0.0, "bar");
+    // a thin line in the song's colour along the top edge
+    if app.now.is_some() {
+        let frac = app.duration.map(|d| (app.position().as_secs_f32() / d.as_secs_f32().max(1.0)).clamp(0.0, 1.0)).unwrap_or(0.0);
+        painter.line_segment([rect.left_top(), pos2(rect.left() + rect.width() * frac, rect.top())], Stroke::new(2.0, song_accent(app)));
+    }
 
     let bw = (rect.width() * 0.32).clamp(260.0, 520.0);
     let pr = Rect::from_center_size(pos2(cx, cy + 25.0), vec2(bw, 14.0));
@@ -1512,7 +1551,8 @@ fn controls(app: &mut App, ui: &Ui, painter: &egui::Painter, cx: f32, cy: f32, p
             ui.ctx().set_cursor_icon(CursorIcon::Progress);
         }
         let hover = resp.hovered();
-        let ic = |on: bool| if on { th::accent() } else if hover { th::TEXT } else { th::MUTED.gamma_multiply(1.2) };
+        let on_c = song_accent(app);
+        let ic = |on: bool| if on { on_c } else if hover { th::TEXT } else { th::MUTED.gamma_multiply(1.2) };
         let s = play_d * 0.36;
         match what {
             "shuffle" => icon_shuffle(painter, c, s * 1.1, ic(app.shuffle)),
@@ -1521,7 +1561,7 @@ fn controls(app: &mut App, ui: &Ui, painter: &egui::Painter, cx: f32, cy: f32, p
             "repeat" => icon_repeat(painter, c, s * 1.15, ic(app.repeat != Repeat::Off), app.repeat == Repeat::One),
             _ => {
                 painter.circle_filled(c, play_d / 2.0 + if hover { 1.5 } else { 0.0 }, play_bg);
-                if app.state == State::Loading {
+                if app.state == State::Loading || app.resuming.is_some() {
                     let t = app.started.elapsed().as_secs_f32();
                     let spin = ["|", "/", "-", "\\"][(t * 10.0) as usize % 4];
                     text(painter, c, Align2::CENTER_CENTER, spin, f(play_d * 0.42, Fam::MonoMed), play_fg, 0.0, None);
@@ -1571,6 +1611,15 @@ fn now_playing(app: &mut App, ui: &mut Ui) {
 
     // ----- left: poster -----
     let m = 56.0;
+    if app.settings.np_back_left {
+        let back = Rect::from_min_size(left.min + vec2(m, 36.0), vec2(90.0, 26.0));
+        let br = click(ui, back, "np-home-left");
+        text(&painter, pos2(back.left(), back.center().y), Align2::LEFT_CENTER, "←  home", f(13.0, Fam::Mono), if br.hovered() { th::TEXT } else { th::MUTED }, 0.0, None);
+        tip(ui, &br, "back (esc)");
+        if br.clicked() {
+            app.now_view = false;
+        }
+    }
     label(&painter, left.min + vec2(m + 4.0, 96.0), Align2::LEFT_TOP, "side a", th::TEXT);
     label(&painter, pos2(left.left() + m + 14.0, left.top() + left.height() * 0.58), Align2::LEFT_TOP, &format!("track {:02}", app.queue_pos + 1), th::TEXT);
     if let Some(al) = &t.album {
@@ -1620,11 +1669,13 @@ fn now_playing(app: &mut App, ui: &mut Ui) {
     // ----- right: details + controls -----
     let rx = right.left() + 48.0;
     let rw = right.width() - 96.0;
-    let back = Rect::from_min_size(pos2(rx, right.top() + 36.0), vec2(80.0, 24.0));
-    let br = click(ui, back, "np-home");
-    text(&painter, pos2(back.left(), back.center().y), Align2::LEFT_CENTER, "←  home", f(13.0, Fam::Mono), if br.hovered() { th::TEXT } else { th::MUTED }, 0.0, None);
-    if br.clicked() {
-        app.now_view = false;
+    if !app.settings.np_back_left {
+        let back = Rect::from_min_size(pos2(rx, right.top() + 36.0), vec2(80.0, 24.0));
+        let br = click(ui, back, "np-home");
+        text(&painter, pos2(back.left(), back.center().y), Align2::LEFT_CENTER, "←  home", f(13.0, Fam::Mono), if br.hovered() { th::TEXT } else { th::MUTED }, 0.0, None);
+        if br.clicked() {
+            app.now_view = false;
+        }
     }
     let fs = app.is_fullscreen();
     let (fsr, fsc) = bracket_right(ui, &painter, pos2(right.right() - 48.0, right.top() + 48.0), if fs { "exit full screen" } else { "full screen" }, th::MUTED, false, "np-fs");
@@ -1671,50 +1722,51 @@ fn now_playing(app: &mut App, ui: &mut Ui) {
     y += 92.0;
 
     controls(app, ui, &painter, rx + rw / 2.0, y, 76.0, pal.accent, Color32::WHITE, 46.0, "np");
-    y += 64.0;
+    y += 62.0;
 
-    // volume in the full player too
-    volume(app, ui, &painter, pos2(rx + rw, y), "np-vol");
-    y += 30.0;
-
+    // like + save on the left, volume on the right
     let liked = app.lib.is_liked(&t.id);
     let downloaded = app.lib.local_file(&t.id).is_some();
+    let (lr, lc) = bracket(ui, &painter, pos2(rx, y), if liked { "♥ liked" } else { "+ like" }, if liked { th::TEXT } else { th::MUTED }, true, "np-like");
+    if lc {
+        app.toggle_like(&t);
+    }
+    let (_, sc) = bracket(ui, &painter, pos2(lr.right() + 10.0, y), if downloaded { "✓ saved" } else { "v save" }, if downloaded { th::TEXT } else { th::MUTED }, true, "np-save");
+    if sc {
+        if let Some(p) = app.lib.local_file(&t.id) {
+            crate::settings::reveal(&p);
+        } else {
+            app.download(&t);
+        }
+    }
+    volume(app, ui, &painter, pos2(rx + rw, lr.center().y), "np-vol");
+    y += 58.0;
+
+    // tabs
     let mut bx = rx;
-    let buttons = [
-        (if liked { "♥ liked" } else { "+ like" }, "like"),
-        ("queue", "queue"),
-        ("lyrics", "lyrics"),
-        (if downloaded { "✓ saved" } else { "v save" }, "save"),
-    ];
-    for (s, key) in buttons {
-        let active = (key == "lyrics" && app.show_lyrics) || (key == "queue" && !app.show_lyrics) || (key == "like" && liked) || (key == "save" && downloaded);
-        let (r, clicked) = bracket(ui, &painter, pos2(bx, y), s, if active { th::TEXT } else { th::MUTED }, true, key);
-        bx = r.right() + 12.0;
+    for (s, tab) in [("more like this", NpTab::Similar), ("queue", NpTab::Queue), ("lyrics", NpTab::Lyrics)] {
+        let active = app.np_tab == tab;
+        let (r, clicked) = bracket(ui, &painter, pos2(bx, y), s, if active { th::TEXT } else { th::MUTED }, false, &format!("np-tab-{s}"));
+        if active {
+            painter.line_segment([r.left_bottom() + vec2(2.0, 4.0), r.right_bottom() + vec2(-2.0, 4.0)], Stroke::new(2.0, pal.accent));
+        }
+        bx = r.right() + 22.0;
         if clicked {
-            match key {
-                "like" => app.toggle_like(&t),
-                "queue" => app.show_lyrics = false,
-                "lyrics" => {
-                    app.show_lyrics = true;
-                    app.ensure_lyrics();
-                }
-                _ => {
-                    if let Some(p) = app.lib.local_file(&t.id) {
-                        crate::settings::reveal(&p);
-                    } else {
-                        app.download(&t);
-                    }
-                }
+            app.np_tab = tab;
+            match tab {
+                NpTab::Similar => app.load_similar(&t),
+                NpTab::Lyrics => app.ensure_lyrics(),
+                NpTab::Queue => {}
             }
         }
     }
-    y += 64.0;
+    y += 40.0;
 
     let panel = Rect::from_min_max(pos2(rx, y), pos2(rx + rw, right.bottom() - 28.0));
-    if app.show_lyrics {
-        lyrics_panel(app, ui, &painter, panel);
-    } else {
-        up_next(app, ui, &painter, panel);
+    match app.np_tab {
+        NpTab::Similar => more_like_this(app, ui, &painter, panel, &t),
+        NpTab::Queue => up_next(app, ui, &painter, panel),
+        NpTab::Lyrics => lyrics_panel(app, ui, &painter, panel),
     }
 
     if !app.status.is_empty() && app.status_at.elapsed() < Duration::from_secs(6) {
@@ -1752,9 +1804,54 @@ fn visualizer(app: &mut App, painter: &egui::Painter, r: Rect, color: Color32) {
     }
 }
 
+/// Song covers with titles: songs like the one playing.
+fn more_like_this(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, t: &Track) {
+    text(painter, pos2(r.right(), r.top() - 30.0), Align2::RIGHT_TOP, "right-click for options", f(11.0, Fam::Mono), th::DIM, 0.0, None);
+    let r = Rect::from_min_max(r.min - vec2(0.0, 22.0), r.max);
+    let list = match app.similar.get(&t.id) {
+        Some(Some(l)) => l.clone(),
+        Some(None) => {
+            text(painter, r.min + vec2(0.0, 32.0), Align2::LEFT_TOP, "finding similar songs…", f(13.0, Fam::Mono), th::DIM, 0.0, None);
+            return;
+        }
+        None => {
+            app.load_similar(t);
+            return;
+        }
+    };
+    if list.is_empty() {
+        text(painter, r.min + vec2(0.0, 32.0), Align2::LEFT_TOP, "couldn't find similar songs for this one.", f(13.0, Fam::Mono), th::DIM, 0.0, None);
+        return;
+    }
+    let cols = if r.width() > 700.0 { 5 } else { 4 };
+    let gap = 16.0;
+    let tile = ((r.width() - gap * (cols - 1) as f32) / cols as f32).min(150.0);
+    let cell_h = tile + 50.0;
+    let rows = (((r.height() - 30.0) / cell_h) as usize).max(1);
+    let shown: Vec<Track> = list.iter().take(cols * rows).cloned().collect();
+    for (i, s) in shown.iter().enumerate() {
+        let tr = Rect::from_min_size(pos2(r.left() + (i % cols) as f32 * (tile + gap), r.top() + 30.0 + (i / cols) as f32 * cell_h), vec2(tile, tile));
+        let resp = click(ui, Rect::from_min_size(tr.min, vec2(tile, tile + 44.0)), ("similar", i));
+        let tr = tr.translate(vec2(0.0, if resp.hovered() { -2.0 } else { 0.0 }));
+        cover_tile(app, painter, tr, s, None);
+        if resp.hovered() {
+            app.preload(&[s.id.clone()], true);
+            let c = tr.right_bottom() - vec2(22.0, 22.0);
+            painter.circle_filled(c, 15.0, th::TEXT);
+            icon_play(painter, c + vec2(1.5, 0.0), 11.0, Color32::BLACK);
+        }
+        text(painter, pos2(tr.left(), tr.bottom() + 8.0), Align2::LEFT_TOP, &s.title, f(14.0, Fam::Display), th::TEXT, -0.2, Some(tile));
+        text(painter, pos2(tr.left(), tr.bottom() + 26.0), Align2::LEFT_TOP, &s.artist, f(12.5, Fam::Body), th::MUTED, 0.0, Some(tile));
+        if resp.clicked() {
+            app.play_at(list.clone(), i);
+        }
+        resp.context_menu(|ui| track_menu(app, ui, s, &list, i, RowKind::Normal));
+    }
+}
+
 fn up_next(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect) {
-    label(painter, r.min, Align2::LEFT_TOP, "up next", th::MUTED);
-    text(painter, pos2(r.right(), r.top()), Align2::RIGHT_TOP, "right-click for options", f(11.0, Fam::Mono), th::DIM, 0.0, None);
+    text(painter, pos2(r.right(), r.top() - 30.0), Align2::RIGHT_TOP, "right-click for options", f(11.0, Fam::Mono), th::DIM, 0.0, None);
+    let r = Rect::from_min_max(r.min - vec2(0.0, 22.0), r.max);
     let row_h = 60.0;
     let max_rows = (((r.height() - 30.0) / row_h) as usize).max(1);
     let queue = app.queue.clone();
@@ -1785,8 +1882,7 @@ fn up_next(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect) {
 }
 
 fn lyrics_panel(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect) {
-    label(painter, r.min, Align2::LEFT_TOP, "lyrics", th::MUTED);
-    let body = Rect::from_min_max(r.min + vec2(0.0, 30.0), r.max);
+    let body = Rect::from_min_max(r.min + vec2(0.0, 8.0), r.max);
     let p = painter.with_clip_rect(body.expand2(vec2(10.0, 0.0)));
     let id = app.now.as_ref().map(|t| t.id.clone()).unwrap_or_default();
     let mut seek_to: Option<Duration> = None;
