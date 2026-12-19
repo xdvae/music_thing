@@ -1,68 +1,126 @@
-# tunebox
+<p align="center">
+  <img src="docs/screenshots/icon.png" width="128" alt="tunebox icon">
+</p>
 
-A small desktop music player in Rust, for Windows and Linux. Search YouTube Music and the songs stream straight away. The whole UI is drawn in colourful ASCII: album covers, the progress bar, volume, the visualizer and the buttons.
+<h1 align="center">tunebox</h1>
+
+<p align="center">
+  A fast, minimal desktop music player with an ASCII art look.<br>
+  Search YouTube Music, click a song, and it plays right away.<br>
+  For Windows and Linux. Built in Rust.
+</p>
+
+<p align="center">
+  <a href="https://github.com/xdvae/music_thing/releases/latest/download/tunebox-windows-x64.zip"><b>⬇ Download for Windows</b></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/xdvae/music_thing/releases/latest/download/tunebox-linux-x64.tar.gz"><b>⬇ Download for Linux</b></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/xdvae/music_thing/releases">All releases</a>
+</p>
+
+![tunebox home screen](docs/screenshots/home.png)
+
+## Install
+
+### Windows
+1. **[Download tunebox-windows-x64.zip](https://github.com/xdvae/music_thing/releases/latest/download/tunebox-windows-x64.zip)**
+2. Right-click the zip → **Extract All**.
+3. Open the `tunebox` folder and double-click **`tunebox.exe`**.
+
+The first time, Windows may say *"Windows protected your PC"*, because the app isn't code-signed. Click **More info → Run anyway**.
+
+Nothing to install. Keep `tunebox.exe`, `yt-dlp.exe` and `deno.exe` together in the same folder. To pin it, right-click `tunebox.exe` → **Pin to Start** or **Pin to taskbar**.
+
+### Linux
+```bash
+curl -LO https://github.com/xdvae/music_thing/releases/latest/download/tunebox-linux-x64.tar.gz
+tar xzf tunebox-linux-x64.tar.gz
+./tunebox/tunebox
+```
+You need a normal desktop with sound (ALSA or PulseAudio/PipeWire).
 
 ## Features
 
-- **Instant play, like Mochy.** Songs are fetched the way Mochy does it (through NewPipe): tunebox asks YouTube for the stream as the Android YouTube app, which gives a direct audio link in one quick request, with no yt-dlp. yt-dlp is only a fallback and what the download button uses. On top of that, tunebox looks up the direct audio links of songs you're likely to play next: top search results, whatever you hover, the next song in the queue. When you press play, the audio comes straight from YouTube's servers and starts in well under a second. Songs that weren't looked up yet still stream through yt-dlp.
-- **Streams songs, saves nothing.** Audio is held in memory while it plays. The next song in the queue starts loading early so tracks change without a gap.
-- **Downloads only when you ask.** Use `[ v save ]` in the player or right-click → Download. Downloaded songs show up under **Downloads** and play offline.
-- **ASCII covers** in colour, with five character styles (classic, blocks, dots, binary, lines).
-- **Home recommendations** come from YouTube Music's song radio, seeded with what you've played and liked: *Mixed for you*, *Because you played …* and *From your likes*. When the queue ends, similar songs keep playing (you can turn that off).
-- **Search** shows suggestions as you type (YouTube Music suggestions plus matches from your own library), song and album results, and accepts pasted YouTube links.
-- **Album pages:** click an album name anywhere, or use the Albums tab in search.
-- **Right-click any song** for play, play next, add to queue, like, download, go to album, search artist and copy link.
-- **Now Playing:** poster layout, visualizer, volume, up next, and lyrics. Click any lyric line to jump to it.
-- **Settings:** skip length, volume step, audio quality, instant play, autoplay, accent colour, ASCII style, interface size, visualizer, start in full screen, search source, suggestions, download folder, clearing history and likes, and updating yt-dlp.
-- Picks up where you left off: the last song, queue and position come back when you reopen the app.
-- Full screen (`F11`), shuffle, repeat (all / one), and back/forward that remember each page's results.
+- **Instant play.** Songs stream straight from YouTube, the same way the Android app Mochy Music (via NewPipe) gets them, and start in under a second. Nothing is saved unless you choose to download.
+- **ASCII everything.** Album covers become coloured characters, and the progress bar, volume, visualizer and buttons are text too. There are five character styles and six accent colours.
+- **Recommendations** built from YouTube Music's song radio, based on what you play and like: *Mixed for you*, *Because you played…*, *From your likes*. When the queue ends, similar songs keep playing.
+- **Search with suggestions** as you type: songs, albums, and matches from your own library. You can also paste a YouTube link.
+- **Album pages**, plus **liked songs**, **recently played** and **downloads** (downloads play offline).
+- **Right-click any song** to play next, add to queue, like, download, go to album, search artist or copy link.
+- **Now Playing screen** with a big poster layout, a visualizer, *More like this*, the queue, and synced lyrics. Click a lyric line to jump to it.
+- **Picks up where you left off.** It remembers the last song, queue and position.
+- Full screen, shuffle, repeat, and a settings page for everything.
 
-### Keys
-
-| Key | |
+| | |
 |---|---|
-| `/` | search |
-| `Space` | play / pause |
-| `←` `→` | skip 10 s (adjustable); hold to scrub |
-| `↑` `↓` | volume |
-| `F11` | full screen |
-| `Esc` | close / leave Now Playing |
-| mouse back / forward | go back / forward |
+| ![Now playing](docs/screenshots/now-playing.png) | ![Lyrics](docs/screenshots/lyrics.png) |
+| **Now Playing** with *More like this* | **Synced lyrics**: click a line to jump |
+| ![Search](docs/screenshots/search.png) | ![Suggestions](docs/screenshots/suggestions.png) |
+| **Search** | **Suggestions** while typing |
+| ![Right-click menu](docs/screenshots/right-click.png) | ![Settings](docs/screenshots/settings.png) |
+| **Right-click** any song | **Settings** |
+
+## Keys
+
+| Key | What it does |
+|---|---|
+| `/` | Search |
+| `Space` | Play / pause |
+| `←` `→` | Skip back / forward (10 s by default). Hold to scrub. |
+| `↑` `↓` | Volume |
+| `F11` | Full screen |
+| `Esc` | Close / leave Now Playing |
+| Mouse back / forward | Go back / forward |
+
+## Troubleshooting
+
+- **A song won't play.** Open Settings → **update yt-dlp**, then try again. YouTube changes things often.
+- **"Still loading — you can seek in a moment."** You can seek once a song has fully loaded, usually a couple of seconds after it starts.
+- **Where are my files?** Downloads go to `Downloads\tunebox` (you can change it in Settings). Liked songs, history and settings are under Settings → **open data folder**.
+- **Found a bug?** [Open an issue](https://github.com/xdvae/music_thing/issues) with a screenshot. If tunebox crashed, attach `crash.log` from the data folder.
 
 ## How it works
 
 ```
-search box ─► ytmusic.rs (YouTube Music InnerTube API) ─► results
-                 └─ fails? ─► yt-dlp "ytsearch"
-
-play ─► yt-dlp -o -  (stdout) ─► stream.rs memory buffer ─► rodio decoder ─► speakers
-                                        └─ download button: write buffer to Downloads
+search ─► YouTube Music API (InnerTube, WEB_REMIX) ─► songs, albums, suggestions, radio
+play   ─► InnerTube player (Android client, the NewPipe method) ─► direct audio link
+           └─ if that fails ─► yt-dlp
+       ─► audio streamed into memory ─► rodio decoder ─► speakers
 ```
 
 | File | What it does |
 |---|---|
-| `src/stream.rs` | Streams a song into memory, either directly from a looked-up link or through yt-dlp. `MemReader` makes the decoder wait for bytes that haven't arrived yet. |
-| `src/innertube.rs` | Fast stream links from YouTube's Android client (the NewPipe/Mochy method). |
-| `src/resolve.rs` | Looks up direct audio links ahead of time, for instant play. |
-| `src/settings.rs` | Settings, saved to settings.json. |
-| `src/ytmusic.rs` | YouTube Music search, the same request the music.youtube.com page sends. |
-| `src/ytdlp.rs` | Runs yt-dlp. It handles YouTube's signatures, tokens and JS challenge. |
-| `src/art.rs` | Fetches covers and turns them into ASCII. |
-| `src/ui.rs` | All the screens. |
-| `src/theme.rs` | Colours, the per-song colour pairs, fonts. |
-| `src/tap.rs` | Listens to the audio for the visualizer. |
-| `src/lyrics.rs` | LRCLIB lyrics. |
-| `src/store.rs` | Liked / history / volume. |
+| `src/innertube.rs` | Fast stream links from YouTube's Android client (the NewPipe / Mochy method) |
+| `src/ytmusic.rs` | YouTube Music search, albums, suggestions and song radio |
+| `src/stream.rs` | Streams a song into memory and plays it while it arrives |
+| `src/resolve.rs` | Looks up links ahead of time for songs you're likely to play |
+| `src/ytdlp.rs` | yt-dlp, used as a fallback and for downloads |
+| `src/art.rs` | Turns cover images into ASCII art |
+| `src/ui.rs` | Every screen |
+| `src/theme.rs` | Colours, per-song palettes, fonts |
+| `src/settings.rs`, `src/store.rs` | Settings, liked songs, history, downloads, last session |
+| `src/lyrics.rs` | Lyrics from [LRCLIB](https://lrclib.net) |
 
-## Getting it
+## Build from source
 
-**Windows:** open the repo's **Actions** tab, pick the latest run, and download **TuneBox-Windows**. It has `tunebox.exe`, `yt-dlp.exe` and `deno.exe`. Keep the three files together and run `tunebox.exe`.
+You need [Rust](https://rustup.rs). On Linux you also need the ALSA headers (`sudo apt install libasound2-dev pkg-config`).
 
-**Build it yourself:** you need Rust. On Linux, also `libasound2-dev` / `alsa-lib-devel`. Run `cargo run --release`. You'll also need yt-dlp, plus Deno or Node (yt-dlp needs a JS runtime for YouTube), either on your PATH or next to the binary. `build-windows.bat` builds and bundles everything on Windows.
+```bash
+git clone https://github.com/xdvae/music_thing
+cd music_thing
+cargo run --release
+```
 
-## Troubleshooting
+For playback fallback and downloads, put `yt-dlp` and `deno` on your PATH or next to the binary. On Windows, `build-windows.bat` builds the app and fetches both.
 
-- **Songs won't load:** update yt-dlp (`yt-dlp -U`) and make sure `deno.exe` is next to the app.
-- **Seeking says "still loading":** you can seek once the whole song is in memory, usually a few seconds after it starts.
+To release a new version, bump `version` in `Cargo.toml`, update `CHANGELOG.md` and `docs/release-notes.md`, then push a tag such as `v1.0.1`. GitHub Actions builds and publishes the downloads.
 
-Fonts: Inter and JetBrains Mono (SIL Open Font License, see `assets/fonts`).
+## Credits
+
+- [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [NewPipe Extractor](https://github.com/TeamNewPipe/NewPipeExtractor) for figuring out how YouTube works
+- [Mochy Music](https://github.com/realidkroo/Mochy-Music) for the inspiration
+- [egui](https://github.com/emilk/egui), [rodio](https://github.com/RustAudio/rodio) and [symphonia](https://github.com/pdeljanov/Symphonia)
+- Fonts: [Inter](https://github.com/rsms/inter) and [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) (SIL Open Font License)
+- Lyrics: [LRCLIB](https://lrclib.net)
+
+tunebox is a personal project and isn't affiliated with YouTube or Google. Please respect the rights of artists and YouTube's terms in your country.

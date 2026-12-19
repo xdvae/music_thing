@@ -1,0 +1,74 @@
+name: release
+
+# Push a tag like v1.0.0 and this builds tunebox for Windows and Linux,
+# bundles yt-dlp + deno next to it, and publishes a GitHub release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - name: Bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory tunebox | Out-Null
+          Copy-Item target/release/tunebox.exe tunebox/
+          Invoke-WebRequest https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe -OutFile tunebox/yt-dlp.exe
+          Invoke-WebRequest https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip -OutFile deno.zip
+          Expand-Archive deno.zip tunebox
+          Copy-Item docs/THIRD-PARTY-NOTICES.txt tunebox/
+          Copy-Item docs/START-HERE.txt tunebox/
+          Compress-Archive -Path tunebox -DestinationPath tunebox-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: tunebox-windows-x64.zip
+
+  linux:
+    # Older Ubuntu = works on more Linux versions.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+      - run: cargo test && cargo build --release
+      - name: Bundle
+        run: |
+          mkdir tunebox
+          cp target/release/tunebox tunebox/
+          curl -fsSL -o tunebox/yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux
+          curl -fsSL -o deno.zip https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip
+          unzip -q deno.zip -d tunebox
+          chmod +x tunebox/tunebox tunebox/yt-dlp tunebox/deno
+          cp docs/THIRD-PARTY-NOTICES.txt docs/START-HERE.txt tunebox/
+          tar czf tunebox-linux-x64.tar.gz tunebox
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: tunebox-linux-x64.tar.gz
+
+  release:
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: tunebox ${{ github.ref_name }}
+          body_path: docs/release-notes.md
+          files: |
+            tunebox-windows-x64.zip
+            tunebox-linux-x64.tar.gz
+          make_latest: true

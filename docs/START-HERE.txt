@@ -1,0 +1,18 @@
+tunebox
+=======
+
+Windows: double-click tunebox.exe
+Linux:   run ./tunebox
+
+Keep these files together in one folder:
+  tunebox(.exe)  - the app
+  yt-dlp(.exe)   - backup way of getting songs, and the download button
+  deno(.exe)     - helps yt-dlp with YouTube
+
+Windows may say "Windows protected your PC" the first time,
+because the app isn't signed. Click "More info" -> "Run anyway".
+
+Keys:  /  search      space  play/pause     <- ->  skip (hold to scrub)
+       up/down  volume      F11  full screen    esc  back
+
+More help: https://github.com/xdvae/music_thing
