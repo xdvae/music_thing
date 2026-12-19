@@ -113,7 +113,7 @@ cargo run --release
 
 For playback fallback and downloads, put `yt-dlp` and `deno` on your PATH or next to the binary. On Windows, `build-windows.bat` builds the app and fetches both.
 
-To release a new version, bump `version` in `Cargo.toml`, update `CHANGELOG.md` and `docs/release-notes.md`, then push a tag such as `v1.0.1`. GitHub Actions builds and publishes the downloads.
+To release a new version, bump `version` in `Cargo.toml`, update `CHANGELOG.md` and `docs/release-notes.md`, then push to `main`. GitHub Actions builds the Windows and Linux downloads and publishes them as a new release.
 
 ## Credits
 
