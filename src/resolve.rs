@@ -25,6 +25,10 @@ pub struct Resolved {
     pub size: Option<u64>,
     /// Unix time the link stops working.
     pub expires: u64,
+    /// YouTube's loudness measure, for "even out songs".
+    pub loudness_db: Option<f64>,
+    /// Which YouTube app the link was asked for as (or "yt-dlp").
+    pub client: String,
 }
 
 impl Resolved {
@@ -205,7 +209,7 @@ fn parse_line(line: &str) -> Option<(String, Resolved)> {
         .find_map(|kv| kv.strip_prefix("expire="))
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(now + Duration::from_secs(3 * 3600).as_secs());
-    Some((id, Resolved { url, headers, size, expires }))
+    Some((id, Resolved { url, headers, size, expires, loudness_db: None, client: "yt-dlp".into() }))
 }
 
 #[cfg(test)]

@@ -31,11 +31,12 @@ pub struct Library {
     pub liked: Vec<Track>,
     pub downloads: Vec<Download>,
     pub volume: f32,
+    pub shuffle: bool,
 }
 
 impl Default for Library {
     fn default() -> Self {
-        Self { session: None, history: vec![], liked: vec![], downloads: vec![], volume: 0.75 }
+        Self { shuffle: false, session: None, history: vec![], liked: vec![], downloads: vec![], volume: 0.75 }
     }
 }
 

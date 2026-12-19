@@ -52,6 +52,22 @@ pub struct Settings {
     pub suggestions: bool,
     // downloads
     pub download_dir: String,
+    // audio
+    pub crossfade_secs: u32,
+    pub normalize: bool,
+    pub skip_silence: bool,
+    pub eq_preset: usize,
+    pub keep_shuffle: bool,
+    // lyrics
+    /// 0 = best of all sources, else 1 + index into lyrics::SOURCES.
+    pub lyrics_source_idx: usize,
+    pub lyrics_size: u32,
+    // look
+    /// Covers in the image's own colours (true) or the tile palette (false).
+    pub full_colour: bool,
+    /// Client ID of the user's own Spotify app (for importing liked songs).
+    #[serde(default)]
+    pub spotify_client_id: String,
 }
 
 impl Default for Settings {
@@ -71,6 +87,15 @@ impl Default for Settings {
             search_source: SearchSource::YouTubeMusic,
             suggestions: true,
             download_dir: default_download_dir().display().to_string(),
+            crossfade_secs: 0,
+            normalize: true,
+            skip_silence: false,
+            eq_preset: 0,
+            keep_shuffle: false,
+            lyrics_source_idx: 0,
+            lyrics_size: 100,
+            full_colour: true,
+            spotify_client_id: String::new(),
         }
     }
 }
@@ -112,6 +137,10 @@ impl Settings {
         }
     }
 
+    pub fn lyrics_source(&self) -> Option<&'static str> {
+        self.lyrics_source_idx.checked_sub(1).and_then(|i| crate::lyrics::SOURCES.get(i).copied())
+    }
+
     pub fn download_dir(&self) -> PathBuf {
         PathBuf::from(self.download_dir.trim())
     }
@@ -126,6 +155,16 @@ pub fn open_folder(p: &std::path::Path) {
     let _ = std::process::Command::new("open").arg(p).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+}
+
+/// Open a web page in the default browser.
+pub fn open_url(url: &str) {
+    #[cfg(windows)]
+    let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
 /// Show a file selected in Explorer (or just open its folder elsewhere).

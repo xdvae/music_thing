@@ -32,9 +32,22 @@ pub struct Stream {
     cancelled: AtomicBool,
     error: Mutex<Option<String>>,
     children: Mutex<Vec<Child>>,
+    loudness: Mutex<Option<f64>>,
 }
 
 impl Stream {
+    /// YouTube's loudness measure for this song, if known.
+    pub fn loudness(&self) -> Option<f64> {
+        *self.loudness.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Make room for a song of known size up front (one allocation, no regrowing).
+    pub fn reserve(&self, total: usize) {
+        let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        let need = total.saturating_sub(d.len());
+        d.reserve_exact(need.min(64 << 20));
+    }
+
     pub fn len(&self) -> usize {
         self.data.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
@@ -241,39 +254,45 @@ pub fn start_direct(bin: Option<&Path>, track: &Track, link: Resolved, format: &
     s
 }
 
-/// Download the audio in ranges: a small first piece so playback starts at
-/// once, then bigger ones. (YouTube slows down single huge requests.)
-fn fetch_direct(s: &Arc<Stream>, link: &Resolved) -> Result<(), String> {
+/// Download the audio in 1 MB pieces with HTTP Range requests (YouTube
+/// slows down single huge requests). Bytes are handed to the decoder as they
+/// arrive, so playback starts after the first few KB. If a link stops working
+/// halfway, a fresh one is asked for and the download carries on from the
+/// same byte.
+fn fetch_direct(s: &Arc<Stream>, first: &Resolved) -> Result<(), String> {
+    const CHUNK: u64 = 1 << 20;
+    *s.loudness.lock().unwrap_or_else(|e| e.into_inner()) = first.loudness_db;
     let agent = crate::net::media_agent();
+    let mut link = first.clone();
     let mut offset: u64 = 0;
-    let mut chunk: u64 = 192 * 1024;
-    let mut buf = vec![0u8; 64 * 1024];
     let mut retries = 0;
+    let mut refreshes = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+    if let Some(size) = link.size {
+        s.reserve(size as usize);
+    }
     loop {
         if s.cancelled.load(Ordering::Acquire) {
             return Err("cancelled".into());
         }
-        if let Some(size) = link.size {
-            if offset >= size {
-                return Ok(());
-            }
+        if link.size.is_some_and(|size| offset >= size) {
+            return Ok(());
         }
-        let end = offset + chunk - 1;
-        let sep = if link.url.contains('?') { '&' } else { '?' };
-        let url = format!("{}{sep}range={offset}-{end}", link.url);
-        let mut req = agent.get(&url);
+        let end = offset + CHUNK - 1;
+        let mut req = agent.get(&link.url).header("Range", &format!("bytes={offset}-{end}"));
         for (k, v) in &link.headers {
             req = req.header(k.as_str(), v.as_str());
         }
-        let got_before = offset;
+        let before = offset;
         let res = req.call().map_err(|e| e.to_string()).and_then(|mut resp| {
+            let status = resp.status().as_u16();
             let mut reader = resp.body_mut().with_config().limit(u64::MAX).reader();
             loop {
                 if s.cancelled.load(Ordering::Acquire) {
                     return Err("cancelled".into());
                 }
                 match reader.read(&mut buf) {
-                    Ok(0) => return Ok(()),
+                    Ok(0) => return Ok(status),
                     Ok(n) => {
                         s.data.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&buf[..n]);
                         s.grew.notify_all();
@@ -285,26 +304,40 @@ fn fetch_direct(s: &Arc<Stream>, link: &Resolved) -> Result<(), String> {
             }
         });
         match res {
-            Ok(()) => {
-                let got = offset - got_before;
+            Ok(status) => {
                 retries = 0;
-                // The server sent more than we asked for: it ignored the
-                // range and sent the whole file.
-                if got > chunk {
+                let got = offset - before;
+                // 200 instead of 206: the server ignored the range and sent
+                // the whole file.
+                if status == 200 && got > CHUNK {
                     return Ok(());
                 }
-                // A short piece means we reached the end.
-                if got < chunk {
+                if got == 0 || (link.size.is_none() && got < CHUNK) {
                     return if offset > 0 { Ok(()) } else { Err("empty response".into()) };
                 }
-                chunk = (chunk * 4).min(2 * 1024 * 1024);
             }
             Err(e) => {
-                retries += 1;
-                if retries > 3 || offset == 0 {
+                if e == "cancelled" {
                     return Err(e);
                 }
-                std::thread::sleep(Duration::from_millis(400));
+                retries += 1;
+                if retries <= 2 {
+                    std::thread::sleep(Duration::from_millis(300 * retries));
+                    continue;
+                }
+                // The link has probably expired or been cut off: get a fresh
+                // one and carry on from the same byte.
+                if refreshes < 2 && offset > 0 {
+                    refreshes += 1;
+                    if let Ok(fresh) = crate::innertube::resolve(&s.track_id, false) {
+                        if fresh.size == link.size || link.size.is_none() {
+                            link = fresh;
+                            retries = 0;
+                            continue;
+                        }
+                    }
+                }
+                return Err(e);
             }
         }
     }
@@ -313,13 +346,14 @@ fn fetch_direct(s: &Arc<Stream>, link: &Resolved) -> Result<(), String> {
 fn new_stream(id: &str) -> Arc<Stream> {
     Arc::new(Stream {
         track_id: id.to_string(),
-        data: Mutex::new(Vec::with_capacity(6 << 20)),
+        data: Mutex::new(Vec::new()),
         grew: Condvar::new(),
         done: AtomicBool::new(false),
         failed: AtomicBool::new(false),
         cancelled: AtomicBool::new(false),
         error: Mutex::new(None),
         children: Mutex::new(Vec::new()),
+        loudness: Mutex::new(None),
     })
 }
 
@@ -430,6 +464,7 @@ mod tests {
             cancelled: AtomicBool::new(false),
             error: Mutex::new(None),
             children: Mutex::new(Vec::new()),
+            loudness: Mutex::new(None),
         })
     }
 

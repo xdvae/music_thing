@@ -103,7 +103,39 @@ pub fn f(size: f32, fam: Fam) -> FontId {
     FontId::new(size, fam.family())
 }
 
+static WANT_EXTRA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HAVE_EXTRA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Note text that's about to be shown: if it has characters our bundled
+/// fonts don't cover (Hindi, Punjabi, Japanese, Korean…), the big system
+/// fallback fonts get loaded. Until then they stay off (saves ~20 MB).
+pub fn note_text(s: &str) {
+    use std::sync::atomic::Ordering;
+    if HAVE_EXTRA.load(Ordering::Relaxed) || WANT_EXTRA.load(Ordering::Relaxed) {
+        return;
+    }
+    let needs = s.chars().any(|c| {
+        let u = c as u32;
+        (0x0900..0x2000).contains(&u) || (0x2E80..0xFE00).contains(&u) || (0xFF00..0xFFF0).contains(&u) || u >= 0x20000
+    });
+    if needs {
+        WANT_EXTRA.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Load the system fallback fonts if some text asked for them.
+pub fn load_extra_fonts_if_needed(ctx: &egui::Context) {
+    use std::sync::atomic::Ordering;
+    if WANT_EXTRA.load(Ordering::Relaxed) && !HAVE_EXTRA.swap(true, Ordering::Relaxed) {
+        install_fonts_with(ctx, true);
+    }
+}
+
 pub fn install_fonts(ctx: &egui::Context) {
+    install_fonts_with(ctx, false);
+}
+
+fn install_fonts_with(ctx: &egui::Context, extra: bool) {
     let mut fonts = FontDefinitions::default();
     let add = |fonts: &mut FontDefinitions, name: &str, data: &'static [u8]| {
         fonts.font_data.insert(name.into(), Arc::new(FontData::from_static(data)));
@@ -114,11 +146,14 @@ pub fn install_fonts(ctx: &egui::Context) {
     add(&mut fonts, "inter-light", include_bytes!("../assets/fonts/InterDisplay-Light.ttf"));
     add(&mut fonts, "jbm", include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"));
     add(&mut fonts, "jbm-medium", include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf"));
+    // Braille dots at JetBrains Mono's width, for the braille ASCII style
+    add(&mut fonts, "braille", include_bytes!("../assets/fonts/TuneboxBraille.ttf"));
 
     // Song titles can be in any script. Borrow system fonts as fallbacks
     // (Hindi/Punjabi, CJK, symbols) if they exist on this machine.
     let mut fallbacks: Vec<String> = Vec::new();
-    for (i, path) in SYSTEM_FALLBACKS.iter().enumerate() {
+    // small symbol fonts always; the big script fonts only when needed
+    for (i, path) in SYSTEM_FALLBACKS.iter().enumerate().filter(|(_, p)| extra || SMALL_FALLBACKS.contains(p)) {
         if let Ok(bytes) = std::fs::read(path) {
             let name = format!("sys{i}");
             fonts.font_data.insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
@@ -135,13 +170,19 @@ pub fn install_fonts(ctx: &egui::Context) {
         v
     };
     fonts.families.insert(FontFamily::Proportional, chain("inter", &defaults_prop));
-    fonts.families.insert(FontFamily::Monospace, chain("jbm", &defaults_mono));
+    let mono_rest: Vec<String> = std::iter::once("braille".to_string()).chain(defaults_mono.iter().cloned()).collect();
+    fonts.families.insert(FontFamily::Monospace, chain("jbm", &mono_rest));
     fonts.families.insert(FontFamily::Name("display".into()), chain("inter-display", &defaults_prop));
     fonts.families.insert(FontFamily::Name("light".into()), chain("inter-light", &defaults_prop));
     fonts.families.insert(FontFamily::Name("medium".into()), chain("inter-medium", &defaults_prop));
-    fonts.families.insert(FontFamily::Name("mono-med".into()), chain("jbm-medium", &defaults_mono));
+    fonts.families.insert(FontFamily::Name("mono-med".into()), chain("jbm-medium", &mono_rest));
     ctx.set_fonts(fonts);
 }
+
+#[cfg(windows)]
+const SMALL_FALLBACKS: &[&str] = &[r"C:\Windows\Fonts\seguisym.ttf"];
+#[cfg(not(windows))]
+const SMALL_FALLBACKS: &[&str] = &[];
 
 #[cfg(windows)]
 const SYSTEM_FALLBACKS: &[&str] = &[
@@ -197,6 +238,7 @@ pub fn style(ctx: &egui::Context) {
 // ---------- text ----------
 
 fn job(s: &str, font: FontId, color: Color32, tracking: f32) -> LayoutJob {
+    note_text(s);
     let mut job = LayoutJob::default();
     job.append(
         s,

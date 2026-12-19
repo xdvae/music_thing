@@ -7,15 +7,14 @@
 
 No installer is needed: everything it needs is in the folder. On Windows, if you see *"Windows protected your PC"*, click **More info → Run anyway** (the app isn't code-signed).
 
-## What's in v1.0.0
+## What's new in v1.1.0
 
-The first public release of tunebox, a fast desktop music player with an ASCII art look.
-
-- **Instant play** from YouTube Music, streamed with nothing saved unless you download
-- **ASCII album covers**, per-song colours, five character styles and six accent colours
-- **Recommendations** from song radio, plus *More like this* under the playing song
-- **Search suggestions**, album pages, liked songs, history and offline downloads
-- **Right-click menus**, synced lyrics (click to jump), full screen, settings
-- **Remembers** your last song and position
+- **Faster instant play**, the Mochy Desktop way: visionOS → iPad → Android stream links, checked and streamed in 1 MB pieces
+- **Crossfade, skip silence, even volume and an equaliser**
+- **Better lyrics**: word-by-word karaoke from six free sources (BetterLyrics, Unison, LRCLIB, SimpMusic, NetEase, YouTube Music), scrollable, click to jump
+- **Import from Spotify**: playlist links, data exports / CSVs (drop them on the window), or sign in with your own Spotify app for all liked songs
+- **Full-colour ASCII covers** and new styles: detailed, braille, dither
+- **Works at any window size**, with fixed margins and settings that no longer get cut off
+- **Less RAM**
 
 See [CHANGELOG.md](https://github.com/xdvae/music_thing/blob/main/CHANGELOG.md) for everything.

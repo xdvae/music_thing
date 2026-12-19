@@ -73,6 +73,21 @@ pub fn suggestions(input: &str) -> Result<(Vec<String>, Vec<Track>, Vec<Album>),
     Ok((texts, parse(&v), parse_albums(&v)))
 }
 
+/// YouTube Music's own lyrics (plain text) for a song.
+pub fn lyrics(video_id: &str) -> Option<String> {
+    let v = call("next", json!({ "videoId": video_id, "isAudioOnly": true })).ok()?;
+    let mut tabs = Vec::new();
+    collect(&v, "tabRenderer", &mut tabs);
+    let browse_id = tabs.iter().find_map(|t| {
+        t.pointer("/endpoint/browseEndpoint/browseId").and_then(Value::as_str).filter(|id| id.starts_with("MPLY"))
+    })?;
+    let page = call("browse", json!({ "browseId": browse_id })).ok()?;
+    let mut shelves = Vec::new();
+    collect(&page, "musicDescriptionShelfRenderer", &mut shelves);
+    let text = runs_text(shelves.first()?.get("description")).concat();
+    (!text.trim().is_empty()).then_some(text)
+}
+
 /// "Song radio": songs YouTube Music thinks go with this one — the same list
 /// its own app plays after a song. Used for recommendations and autoplay.
 pub fn radio(video_id: &str) -> Result<Vec<Track>, String> {

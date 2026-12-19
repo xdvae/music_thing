@@ -1,48 +1,92 @@
 //! Album covers as ASCII art.
 //!
-//! Each cover image is downloaded once, shrunk to a small brightness grid and
-//! kept in memory. Drawing turns that grid into characters from a density ramp
-//! (" .:-=+*x#%@") at whatever size the spot on screen needs. Until a cover
-//! arrives (or if it can't be fetched), a pattern generated from the song id
-//! is drawn instead, so every song still has its own "cover".
+//! Each cover image is downloaded once and shrunk to a small grid of colour +
+//! brightness (bytes, ~25 KB per cover). Drawing turns that grid into
+//! characters at whatever size the spot on screen needs, in one of several
+//! styles (classic ramp, detailed ramp, blocks, Braille dots, dithered…).
+//!
+//! In full-colour mode each character takes the cover's own colour at that
+//! spot (like asciify.org); otherwise it's tinted with the tile's palette.
+//! Until a cover arrives (or if it can't be fetched), a pattern generated
+//! from the song id is drawn instead, so every song still has a "cover".
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, text::LayoutJob};
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+/// How characters are chosen.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Ramp(&'static [char]),
+    Braille,
+    Dither,
+}
 
-/// Character sets, each from empty to full. Picked in settings.
-pub const CHARSETS: &[(&str, &[char])] = &[
-    ("classic", &[' ', '.', ':', '-', '=', '+', '*', 'x', '#', '%', '@']),
-    ("blocks", &[' ', '░', '░', '▒', '▒', '▓', '▓', '█']),
-    ("dots", &[' ', '.', '·', ':', '•', 'o', 'O', '●']),
-    ("binary", &[' ', ' ', '.', '0', '1', '0', '1']),
-    ("lines", &[' ', '-', '=', '≡', '#']),
+/// Character styles, picked in settings.
+const STYLES: &[(&str, Kind)] = &[
+    ("classic", Kind::Ramp(&[' ', '.', ':', '-', '=', '+', '*', 'x', '#', '%', '@'])),
+    (
+        "detailed",
+        Kind::Ramp(&[
+            ' ', '.', '\'', '`', '^', '"', ',', ':', ';', 'I', 'l', '!', 'i', '>', '<', '~', '+', '_', '-', '?', ']', '[', '}', '{',
+            '1', ')', '(', '|', '/', 't', 'f', 'j', 'r', 'x', 'n', 'u', 'v', 'c', 'z', 'X', 'Y', 'U', 'J', 'C', 'L', 'Q', '0',
+            'O', 'Z', 'm', 'w', 'q', 'p', 'd', 'b', 'k', 'h', 'a', 'o', '*', '#', 'M', 'W', '&', '8', '%', 'B', '@', '$',
+        ]),
+    ),
+    ("braille", Kind::Braille),
+    ("blocks", Kind::Ramp(&[' ', '░', '░', '▒', '▒', '▓', '▓', '█'])),
+    ("dots", Kind::Ramp(&[' ', '.', '·', ':', '•', 'o', 'O', '●'])),
+    ("dither", Kind::Dither),
+    ("binary", Kind::Ramp(&[' ', ' ', '.', '0', '1', '0', '1'])),
 ];
-static CHARSET: AtomicUsize = AtomicUsize::new(0);
 
-pub fn set_charset(i: usize) {
-    CHARSET.store(i.min(CHARSETS.len() - 1), Ordering::Relaxed);
+pub fn style_names() -> Vec<&'static str> {
+    STYLES.iter().map(|(n, _)| *n).collect()
 }
 
-fn ramp() -> &'static [char] {
-    CHARSETS[CHARSET.load(Ordering::Relaxed).min(CHARSETS.len() - 1)].1
-}
-const GRID: usize = 64;
+static STYLE: AtomicUsize = AtomicUsize::new(0);
+static FULL_COLOUR: AtomicBool = AtomicBool::new(true);
 
-/// Brightness grid of one cover, values 0..1 (0 = background / empty).
+pub fn set_style(i: usize) {
+    STYLE.store(i.min(STYLES.len() - 1), Ordering::Relaxed);
+}
+pub fn set_full_colour(on: bool) {
+    FULL_COLOUR.store(on, Ordering::Relaxed);
+}
+pub fn full_colour() -> bool {
+    FULL_COLOUR.load(Ordering::Relaxed)
+}
+
+const GRID: usize = 80;
+
+/// A cover, shrunk: brightness (0 = background/empty) and colour per cell.
 pub struct Cover {
-    pub lum: Vec<f32>, // GRID * GRID
+    lum: Vec<u8>,
+    rgb: Vec<[u8; 3]>,
+    /// Average colour, for the tile behind full-colour art.
+    pub avg: [u8; 3],
 }
 
 impl Cover {
-    fn sample(&self, u: f32, v: f32) -> f32 {
+    #[inline]
+    fn at(&self, u: f32, v: f32) -> usize {
         let x = ((u * GRID as f32) as usize).min(GRID - 1);
         let y = ((v * GRID as f32) as usize).min(GRID - 1);
-        self.lum[y * GRID + x]
+        y * GRID + x
+    }
+    #[inline]
+    fn lum(&self, u: f32, v: f32) -> f32 {
+        self.lum[self.at(u, v)] as f32 / 255.0
+    }
+
+    /// A dark tile colour that matches the cover.
+    pub fn tile_colour(&self) -> Color32 {
+        let [r, g, b] = self.avg;
+        let m = 0.22;
+        Color32::from_rgb((r as f32 * m + 8.0) as u8, (g as f32 * m + 8.0) as u8, (b as f32 * m + 10.0) as u8)
     }
 }
 
@@ -64,8 +108,7 @@ impl ArtStore {
         let slots: Arc<Mutex<HashMap<String, Slot>>> = Arc::default();
         let (tx, rx) = channel::<(String, String)>();
         let rx = Arc::new(Mutex::new(rx));
-        // A few workers so a page of results fills in quickly.
-        for _ in 0..4 {
+        for _ in 0..3 {
             let rx = rx.clone();
             let slots = slots.clone();
             let ctx = ctx.clone();
@@ -92,8 +135,13 @@ impl ArtStore {
             Some(Slot::Ready(c)) => Some(c.clone()),
             Some(Slot::Loading) | Some(Slot::Failed) => None,
             None => {
-                slots.insert(id.to_string(), Slot::Loading);
-                let _ = self.queue.send((id.to_string(), url()));
+                let u = url();
+                if u.is_empty() {
+                    slots.insert(id.to_string(), Slot::Failed);
+                } else {
+                    slots.insert(id.to_string(), Slot::Loading);
+                    let _ = self.queue.send((id.to_string(), u));
+                }
                 None
             }
         }
@@ -102,7 +150,7 @@ impl ArtStore {
     /// Forget covers not in `keep` once the store gets large.
     pub fn trim(&self, keep: &HashSet<String>) {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        if slots.len() > 400 {
+        if slots.len() > 160 {
             slots.retain(|k, s| keep.contains(k) || matches!(s, Slot::Loading));
         }
     }
@@ -120,29 +168,22 @@ fn fetch(url: &str) -> Result<Cover, String> {
     Ok(cover_from_image(img))
 }
 
-/// Turn an image into a brightness grid.
+/// Turn an image into the colour + brightness grid.
 ///
-/// Instead of plain brightness we measure how different each pixel is from
-/// the cover's background colour (taken from its edges). That way the
-/// background turns into empty space and the subject turns into dense
-/// characters — the "shape on black" look of the design.
+/// Brightness is measured as "how different from the cover's background
+/// colour (taken from its edges)", so the background becomes empty space and
+/// the subject becomes dense characters.
 pub fn cover_from_image(img: image::DynamicImage) -> Cover {
     let rgb = img.to_rgb8();
     let (w, h) = rgb.dimensions();
-    // YouTube video thumbnails are 4:3 with black bars around a 16:9 frame,
-    // and song art sits square in the middle: take the centre square.
+    // YouTube video thumbnails are 4:3 with bars around a 16:9 frame, with
+    // song art square in the middle: take the centre square.
     let side = if (w as f32 / h as f32 - 4.0 / 3.0).abs() < 0.05 { h * 3 / 4 } else { w.min(h) };
-    let x0 = (w - side) / 2;
-    let y0 = (h - side) / 2;
-    let sq = image::imageops::crop_imm(&rgb, x0, y0, side, side).to_image();
+    let sq = image::imageops::crop_imm(&rgb, (w - side) / 2, (h - side) / 2, side, side).to_image();
     let small = image::imageops::resize(&sq, GRID as u32, GRID as u32, image::imageops::FilterType::Triangle);
+    drop(sq);
 
-    let px: Vec<[f32; 3]> = small
-        .pixels()
-        .map(|p| [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0])
-        .collect();
-
-    // Background colour = median of the border pixels, per channel.
+    let px: Vec<[f32; 3]> = small.pixels().map(|p| [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0]).collect();
     let mut border: Vec<[f32; 3]> = Vec::new();
     for i in 0..GRID {
         for (x, y) in [(i, 0), (i, GRID - 1), (0, i), (GRID - 1, i)] {
@@ -155,17 +196,14 @@ pub fn cover_from_image(img: image::DynamicImage) -> Cover {
         v[v.len() / 2]
     };
     let bg = [median(0), median(1), median(2)];
-
     let raw: Vec<f32> = px
         .iter()
         .map(|p| {
             let d = ((p[0] - bg[0]).powi(2) + (p[1] - bg[1]).powi(2) + (p[2] - bg[2]).powi(2)).sqrt() / 1.732;
             let l = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
-            0.75 * d + 0.25 * l
+            0.7 * d + 0.3 * l
         })
         .collect();
-
-    // Auto-levels between the 4th and 99th percentile.
     let mut sorted = raw.clone();
     sorted.sort_by(|a, b| a.total_cmp(b));
     let lo = sorted[sorted.len() * 4 / 100];
@@ -174,10 +212,13 @@ pub fn cover_from_image(img: image::DynamicImage) -> Cover {
         .iter()
         .map(|v| {
             let n = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
-            if n < 0.07 { 0.0 } else { n.powf(0.85) }
+            if n < 0.06 { 0 } else { (n.powf(0.85) * 255.0) as u8 }
         })
         .collect();
-    Cover { lum }
+    let rgbv: Vec<[u8; 3]> = small.pixels().map(|p| [p[0], p[1], p[2]]).collect();
+    let n = rgbv.len().max(1) as u32;
+    let sum = rgbv.iter().fold([0u32; 3], |a, p| [a[0] + p[0] as u32, a[1] + p[1] as u32, a[2] + p[2] as u32]);
+    Cover { lum, rgb: rgbv, avg: [(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8] }
 }
 
 /// Small stable hash of a string (for colours and generated patterns).
@@ -203,10 +244,7 @@ fn generated(seed: u64, u: f32, v: f32) -> f32 {
             let off = (dx - 0.1).hypot(dy - 0.08);
             ((1.0 - d / 0.3).max(0.0) - (1.0 - off / 0.27).max(0.0) * 1.4).max(0.0)
         }
-        2 => {
-            let ring = ((d * (18.0 + 10.0 * r(3))).sin() * 0.5 + 0.5) * (1.0 - d / 0.45).max(0.0);
-            ring
-        }
+        2 => ((d * (18.0 + 10.0 * r(3))).sin() * 0.5 + 0.5) * (1.0 - d / 0.45).max(0.0),
         _ => {
             let wave = (v - 0.5 - 0.12 * (u * (6.0 + 6.0 * r(3))).sin()).abs();
             (1.0 - wave / 0.16).max(0.0) * (0.6 + 0.4 * (u * 30.0).sin().abs())
@@ -215,42 +253,40 @@ fn generated(seed: u64, u: f32, v: f32) -> f32 {
     if shape < 0.02 && speck > 0.985 { 0.25 } else { shape.min(1.0) }
 }
 
-/// Draw ASCII art into `rect`.
+/// Font size for ASCII art, snapped so only a handful of sizes are ever
+/// rasterized (each size adds glyphs to the font texture — that's memory).
+fn snap_size(size: f32) -> f32 {
+    if size < 12.0 { (size * 2.0).round() / 2.0 } else { size.round() }.clamp(3.0, 40.0)
+}
+
+/// 2×4 ordered-dither thresholds (Braille cells and the dither style).
+const BAYER: [[f32; 2]; 4] = [[0.06, 0.56], [0.81, 0.31], [0.19, 0.69], [0.94, 0.44]];
+
+/// Draw ASCII art into `rect`, about `cols` characters wide.
 ///
-/// `cols` is how many characters wide it is; the font size and row count
-/// follow from that. Brighter cells get denser characters and fuller colour.
-pub fn paint(
-    painter: &egui::Painter,
-    rect: Rect,
-    cover: Option<&Cover>,
-    seed: u64,
-    cols: usize,
-    fg: Color32,
-    font: &egui::FontFamily,
-) {
+/// `fg` tints the characters (palette mode) and colours generated patterns;
+/// in full-colour mode real covers use their own colours.
+pub fn paint(painter: &egui::Painter, rect: Rect, cover: Option<&Cover>, seed: u64, cols: usize, fg: Color32, font: &egui::FontFamily) {
     if rect.width() < 4.0 || cols == 0 {
         return;
     }
-    // JetBrains Mono: advance ≈ 0.6 em; rows a little taller than wide.
-    let cell_w = rect.width() / cols as f32;
-    let size = cell_w / 0.6;
-    let cell_h = size * 1.0;
+    let size = snap_size(rect.width() / cols as f32 / 0.6);
+    let cell_w = size * 0.6;
+    let cell_h = size;
+    let cols = ((rect.width() / cell_w).floor() as usize).max(1);
     let rows = ((rect.height() / cell_h).floor() as usize).max(1);
     let font_id = FontId::new(size, font.clone());
+    let kind = STYLES[STYLE.load(Ordering::Relaxed).min(STYLES.len() - 1)].1;
+    let colour = full_colour() && cover.is_some();
 
-    let ramp = ramp();
-    let top = ramp.len() - 1;
     let mut job = LayoutJob::default();
     let mut run = String::new();
-    let mut run_level: usize = usize::MAX;
-    let push = |job: &mut LayoutJob, run: &mut String, level: usize| {
-        if run.is_empty() {
-            return;
+    let mut run_col: Option<Color32> = None;
+    let flush = |job: &mut LayoutJob, run: &mut String, col: Option<Color32>| {
+        if let (false, Some(c)) = (run.is_empty(), col) {
+            job.append(run, 0.0, egui::TextFormat { font_id: font_id.clone(), color: c, line_height: Some(cell_h), ..Default::default() });
+            run.clear();
         }
-        let a = 0.35 + 0.65 * (level as f32 / top as f32);
-        let color = fg.gamma_multiply(a);
-        job.append(run, 0.0, egui::TextFormat { font_id: font_id.clone(), color, line_height: Some(cell_h), ..Default::default() });
-        run.clear();
     };
 
     for y in 0..rows {
@@ -258,22 +294,75 @@ pub fn paint(
             let u = (x as f32 + 0.5) / cols as f32;
             let v = (y as f32 + 0.5) / rows as f32;
             let val = match cover {
-                Some(c) => c.sample(u, v),
+                Some(c) => c.lum(u, v),
                 None => generated(seed, u, v),
             };
-            let level = ((val * top as f32).round() as usize).min(top);
-            if level != run_level {
-                push(&mut job, &mut run, run_level.min(top));
-                run_level = level;
+            let ch = match kind {
+                Kind::Ramp(r) => r[((val * (r.len() - 1) as f32).round() as usize).min(r.len() - 1)],
+                Kind::Braille => {
+                    // 2 columns × 4 rows of dots per character
+                    let mut bits = 0u32;
+                    const BIT: [[u32; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
+                    for (dy, row) in BIT.iter().enumerate() {
+                        for (dx, bit) in row.iter().enumerate() {
+                            let su = (x as f32 + (dx as f32 + 0.5) / 2.0) / cols as f32;
+                            let sv = (y as f32 + (dy as f32 + 0.5) / 4.0) / rows as f32;
+                            let l = match cover {
+                                Some(c) => c.lum(su, sv),
+                                None => generated(seed, su, sv),
+                            };
+                            if l > BAYER[dy][dx] * 0.85 + 0.05 {
+                                bits |= bit;
+                            }
+                        }
+                    }
+                    if bits == 0 { ' ' } else { char::from_u32(0x2800 + bits).unwrap_or(' ') }
+                }
+                Kind::Dither => {
+                    let t = BAYER[y % 4][x % 2];
+                    if val > t {
+                        if val > 0.75 { '█' } else { '▓' }
+                    } else if val > t * 0.5 {
+                        '·'
+                    } else {
+                        ' '
+                    }
+                }
+            };
+            let level = if ch == ' ' { 0.0 } else { val.max(0.25) };
+            let col = match (colour, cover) {
+                (true, Some(c)) => {
+                    let [r, g, b] = c.rgb[c.at(u, v)];
+                    // lift dark colours so they read on a dark tile, and round
+                    // to 16 steps so neighbouring characters share a run
+                    let mx = r.max(g).max(b).max(1) as f32;
+                    let lift = ((0.45 + 0.55 * level) * 255.0 / mx).max(1.0);
+                    let q = |c: u8| (((c as f32 * lift).min(255.0) as u32 / 16) * 16 + 8).min(255) as u8;
+                    Color32::from_rgb(q(r), q(g), q(b))
+                }
+                _ => {
+                    // 6 alpha steps so runs stay long
+                    let a = 0.35 + 0.65 * ((level * 6.0).round() / 6.0);
+                    fg.gamma_multiply(a)
+                }
+            };
+            // spaces can join whatever run is going
+            let col = if ch == ' ' { run_col.unwrap_or(col) } else { col };
+            if run_col != Some(col) {
+                flush(&mut job, &mut run, run_col);
+                run_col = Some(col);
             }
-            run.push(ramp[level]);
+            run.push(ch);
         }
         run.push('\n');
     }
-    push(&mut job, &mut run, run_level.min(top));
+    flush(&mut job, &mut run, run_col);
 
     let galley = painter.layout_job(job);
-    let pos = Pos2::new(rect.left(), rect.top() + (rect.height() - rows as f32 * cell_h) / 2.0);
+    let pos = Pos2::new(
+        rect.left() + (rect.width() - cols as f32 * cell_w) / 2.0,
+        rect.top() + (rect.height() - rows as f32 * cell_h) / 2.0,
+    );
     painter.with_clip_rect(rect).galley(pos, galley, fg);
 }
 
@@ -283,13 +372,21 @@ mod tests {
 
     #[test]
     fn subject_becomes_dense_and_background_empty() {
-        // Black square with a white disc in the middle.
         let img = image::RgbImage::from_fn(200, 200, |x, y| {
             let d = ((x as f32 - 100.0).powi(2) + (y as f32 - 100.0).powi(2)).sqrt();
-            if d < 50.0 { image::Rgb([240, 230, 220]) } else { image::Rgb([10, 10, 12]) }
+            if d < 50.0 { image::Rgb([240, 120, 40]) } else { image::Rgb([10, 10, 12]) }
         });
         let c = cover_from_image(image::DynamicImage::ImageRgb8(img));
-        assert!(c.sample(0.5, 0.5) > 0.8);
-        assert_eq!(c.sample(0.05, 0.05), 0.0);
+        assert!(c.lum(0.5, 0.5) > 0.8);
+        assert_eq!(c.lum(0.05, 0.05), 0.0);
+        let [r, g, b] = c.rgb[c.at(0.5, 0.5)];
+        assert!(r > 200 && g > 90 && b < 80, "centre keeps its orange colour");
+    }
+
+    #[test]
+    fn sizes_snap() {
+        assert_eq!(snap_size(7.3), 7.5);
+        assert_eq!(snap_size(13.4), 13.0);
+        assert_eq!(snap_size(1.0), 3.0);
     }
 }

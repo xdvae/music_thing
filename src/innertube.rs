@@ -1,14 +1,23 @@
-//! Instant stream links straight from YouTube, the way Mochy does it.
+//! Instant stream links straight from YouTube.
 //!
-//! Mochy uses NewPipeExtractor, which asks YouTube for a song's streams as
-//! the Android YouTube app (through the `reel/reel_item_watch` endpoint).
-//! That client gets direct audio links back that need no signature
-//! deciphering and no JavaScript, so one small HTTP request (a few hundred
-//! milliseconds) is enough to start playing. yt-dlp is only the fallback
-//! (and what the download button uses).
+//! Like Mochy Desktop, tunebox asks YouTube's `player` endpoint for a song as
+//! one of YouTube's own apps. These clients get direct audio links back that
+//! need no signature deciphering and no JavaScript, so one small HTTP request
+//! (a few hundred milliseconds) is enough to start playing. The clients are
+//! tried in this order:
 //!
-//! Recipe and client values follow NewPipeExtractor v0.25.2 (Jan 2026).
+//! 1. **visionOS** (the Apple Vision Pro app), with its own visitor id
+//! 2. **iPadOS** (the iPad app), with a YouTube Music visitor id
+//! 3. **Android** (`reel/reel_item_watch`, the NewPipe method)
+//!
+//! A link is only used if it serves the whole song (some links stop after the
+//! first megabyte). yt-dlp stays as the last fallback, and is what the
+//! download button uses.
+//!
+//! This is tunebox's own implementation of that approach; client values match
+//! what Mochy Desktop and NewPipe use in Dec 2026 / Jan 2026.
 
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,115 +25,286 @@ use serde_json::{Value, json};
 
 use crate::resolve::Resolved;
 
-const GAPIS: &str = "https://youtubei.googleapis.com/youtubei/v1/";
-const CLIENT_NAME: &str = "ANDROID";
-const CLIENT_VERSION: &str = "21.03.36";
 const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 
-fn user_agent() -> String {
-    format!("com.google.android.youtube/{CLIENT_VERSION} (Linux; U; Android 15; US) gzip")
+/// One of YouTube's apps, as far as the player request is concerned.
+pub struct Client {
+    pub name: &'static str,
+    version: &'static str,
+    id: &'static str,
+    user_agent: &'static str,
+    os_name: &'static str,
+    os_version: &'static str,
+    device_make: Option<&'static str>,
+    device_model: Option<&'static str>,
+    sdk: Option<u32>,
+    origin: &'static str,
+    format_version: &'static str,
+    screen: Option<&'static str>,
+    platform: Option<&'static str>,
+    /// Ask YouTube for a visitor id made for this client (else use YT Music's).
+    own_visitor: bool,
+    /// Uses the Android `reel_item_watch` endpoint instead of `player`.
+    reel: bool,
 }
+
+pub const VISION_OS: Client = Client {
+    name: "VISIONOS",
+    version: "1.04",
+    id: "101",
+    user_agent: "com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; US)",
+    os_name: "visionOS",
+    os_version: "26.6.0.23O770",
+    device_make: Some("Apple"),
+    device_model: Some("RealityDevice17,1"),
+    sdk: None,
+    origin: "https://www.youtube.com",
+    format_version: "2",
+    screen: Some("WATCH"),
+    platform: Some("MOBILE"),
+    own_visitor: true,
+    reel: false,
+};
+
+pub const IPAD_OS: Client = Client {
+    name: "IOS",
+    version: "21.03.3",
+    id: "5",
+    user_agent: "com.google.ios.youtube/21.03.3 (iPad7,6; U; CPU iPadOS 17_7_10 like Mac OS X; en-US)",
+    os_name: "iPadOS",
+    os_version: "17.7.10.21H450",
+    device_make: Some("Apple"),
+    device_model: Some("iPad7,6"),
+    sdk: None,
+    origin: "https://music.youtube.com",
+    format_version: "1",
+    screen: None,
+    platform: None,
+    own_visitor: false,
+    reel: false,
+};
+
+pub const ANDROID: Client = Client {
+    name: "ANDROID",
+    version: "21.03.36",
+    id: "3",
+    user_agent: "com.google.android.youtube/21.03.36 (Linux; U; Android 15; US) gzip",
+    os_name: "Android",
+    os_version: "16",
+    device_make: None,
+    device_model: None,
+    sdk: Some(36),
+    origin: "https://youtubei.googleapis.com",
+    format_version: "2",
+    screen: Some("WATCH"),
+    platform: Some("MOBILE"),
+    own_visitor: true,
+    reel: true,
+};
+
+pub const CLIENTS: [&Client; 3] = [&VISION_OS, &IPAD_OS, &ANDROID];
 
 fn random_string(n: usize) -> String {
     (0..n).map(|_| ALPHABET[fastrand::usize(..ALPHABET.len())] as char).collect()
 }
 
-fn context(visitor: Option<&str>) -> Value {
-    let mut client = json!({
-        "clientName": CLIENT_NAME,
-        "clientVersion": CLIENT_VERSION,
-        "clientScreen": "WATCH",
-        "platform": "MOBILE",
-        "osName": "Android",
-        "osVersion": "16",
-        "androidSdkVersion": 36,
-        "hl": "en",
-        "gl": "US",
-        "utcOffsetMinutes": 0
-    });
-    if let Some(v) = visitor {
-        client["visitorData"] = json!(v);
+fn now_unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+impl Client {
+    fn context(&self, visitor: Option<&str>) -> Value {
+        let mut c = json!({
+            "clientName": self.name,
+            "clientVersion": self.version,
+            "osName": self.os_name,
+            "osVersion": self.os_version,
+            "hl": "en",
+            "gl": "US",
+        });
+        if let Some(s) = self.screen {
+            c["clientScreen"] = json!(s);
+            c["utcOffsetMinutes"] = json!(0);
+        }
+        if let Some(p) = self.platform {
+            c["platform"] = json!(p);
+        }
+        if let Some(m) = self.device_make {
+            c["deviceMake"] = json!(m);
+        }
+        if let Some(m) = self.device_model {
+            c["deviceModel"] = json!(m);
+        }
+        if let Some(s) = self.sdk {
+            c["androidSdkVersion"] = json!(s);
+        }
+        if let Some(v) = visitor {
+            c["visitorData"] = json!(v);
+        }
+        let mut ctx = json!({ "client": c });
+        if self.reel {
+            ctx["request"] = json!({ "internalExperimentFlags": [], "useSsl": true });
+            ctx["user"] = json!({ "lockedSafetyMode": false });
+        }
+        ctx
     }
-    json!({
-        "client": client,
-        "request": { "internalExperimentFlags": [], "useSsl": true },
-        "user": { "lockedSafetyMode": false }
-    })
+
+    fn post(&self, endpoint: &str, mut body: Value, visitor: Option<&str>) -> Result<Value, String> {
+        body["context"] = self.context(visitor);
+        let mut url = format!("{}/youtubei/v1/{endpoint}", self.origin);
+        url.push_str(if endpoint.contains('?') { "&prettyPrint=false" } else { "?prettyPrint=false" });
+        let mut req = crate::net::agent()
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("User-Agent", self.user_agent)
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("X-Goog-Api-Format-Version", self.format_version)
+            .header("X-YouTube-Client-Name", self.id)
+            .header("X-YouTube-Client-Version", self.version);
+        if let Some(v) = visitor {
+            req = req.header("X-Goog-Visitor-Id", v);
+        }
+        let mut resp = req.send_json(&body).map_err(|e| e.to_string())?;
+        resp.body_mut().with_config().limit(16 * 1024 * 1024).read_json().map_err(|e| e.to_string())
+    }
 }
 
-fn post(url: &str, body: &Value) -> Result<Value, String> {
-    let mut resp = crate::net::agent()
-        .post(url)
-        .header("User-Agent", &user_agent())
-        .header("X-Goog-Api-Format-Version", "2")
-        .header("Content-Type", "application/json")
-        .send_json(body)
-        .map_err(|e| e.to_string())?;
-    resp.body_mut()
-        .with_config()
-        .limit(16 * 1024 * 1024)
-        .read_json()
-        .map_err(|e| e.to_string())
+// ---------- visitor ids (good for hours, so cached) ----------
+
+fn visitor_cache() -> &'static Mutex<HashMap<&'static str, (String, Instant)>> {
+    static C: OnceLock<Mutex<HashMap<&'static str, (String, Instant)>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// YouTube wants a visitor id with every player request. One is good for
-/// hours, so it's fetched once and reused.
-fn visitor_data() -> Result<String, String> {
-    static CACHE: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
-    if let Some((v, at)) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+fn visitor_for(client: &Client) -> Option<String> {
+    let key = if client.own_visitor { client.name } else { "WEB_REMIX" };
+    if let Some((v, at)) = visitor_cache().lock().unwrap_or_else(|e| e.into_inner()).get(key) {
         if at.elapsed() < Duration::from_secs(3 * 3600) {
-            return Ok(v.clone());
+            return Some(v.clone());
         }
     }
-    let v = post(&format!("{GAPIS}visitor_id?prettyPrint=false"), &json!({ "context": context(None) }))?;
-    let vd = v
-        .pointer("/responseContext/visitorData")
-        .and_then(Value::as_str)
-        .ok_or("no visitorData")?
-        .to_string();
-    *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((vd.clone(), Instant::now()));
-    Ok(vd)
+    let v = if client.own_visitor {
+        let r = client.post("visitor_id", json!({}), None).ok()?;
+        r.pointer("/responseContext/visitorData")?.as_str()?.to_string()
+    } else {
+        music_visitor()?
+    };
+    visitor_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(key, (v.clone(), Instant::now()));
+    Some(v)
 }
 
-/// Direct audio link for a song. `data_saver` prefers the small AAC stream.
-pub fn resolve(video_id: &str, data_saver: bool) -> Result<Resolved, String> {
-    let visitor = visitor_data()?;
+/// YouTube Music hands out a visitor id in its service-worker data.
+fn music_visitor() -> Option<String> {
+    let mut r = crate::net::agent()
+        .get("https://music.youtube.com/sw.js_data")
+        .header("User-Agent", WEB_UA)
+        .call()
+        .ok()?;
+    let text = r.body_mut().read_to_string().ok()?;
+    let v: Value = serde_json::from_str(text.get(5..)?).ok()?;
+    v.get(0)?
+        .get(2)?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|s| s.starts_with("Cgt") || s.starts_with("Cgs"))
+        .map(str::to_string)
+}
+
+fn forget_visitor(client: &Client) {
+    let key = if client.own_visitor { client.name } else { "WEB_REMIX" };
+    visitor_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+}
+
+// ---------- the player request ----------
+
+fn player(client: &Client, video_id: &str) -> Result<(Value, String), String> {
+    let visitor = visitor_for(client);
     let cpn = random_string(16);
-    let body = json!({
-        "context": context(Some(&visitor)),
-        "playerRequest": {
-            "videoId": video_id,
-            "cpn": cpn,
-            "contentCheckOk": true,
-            "racyCheckOk": true
-        },
-        "disablePlayerResponse": false
-    });
-    let url = format!(
-        "{GAPIS}reel/reel_item_watch?prettyPrint=false&t={}&id={video_id}&$fields=playerResponse",
-        random_string(12)
-    );
-    let v = post(&url, &body)?;
-    let player = v.get("playerResponse").unwrap_or(&v);
-    pick_audio(player, &cpn, data_saver)
+    let v = if client.reel {
+        let body = json!({
+            "playerRequest": { "videoId": video_id, "cpn": cpn, "contentCheckOk": true, "racyCheckOk": true },
+            "disablePlayerResponse": false
+        });
+        let ep = format!("reel/reel_item_watch?t={}&id={video_id}&$fields=playerResponse", random_string(12));
+        let r = client.post(&ep, body, visitor.as_deref())?;
+        r.get("playerResponse").cloned().unwrap_or(r)
+    } else {
+        client.post(
+            "player",
+            json!({ "videoId": video_id, "cpn": cpn, "contentCheckOk": true, "racyCheckOk": true }),
+            visitor.as_deref(),
+        )?
+    };
+    let status = v.pointer("/playabilityStatus/status").and_then(Value::as_str).unwrap_or("");
+    if status != "OK" {
+        let reason = v
+            .pointer("/playabilityStatus/reason")
+            .and_then(Value::as_str)
+            .unwrap_or(if status.is_empty() { "no answer" } else { status })
+            .to_string();
+        return Err(reason);
+    }
+    Ok((v, cpn))
+}
+
+/// Direct audio link for a song. Tries each client until one gives a link
+/// that serves the whole song. `data_saver` prefers the smallest AAC stream.
+pub fn resolve(video_id: &str, data_saver: bool) -> Result<Resolved, String> {
+    let mut reasons = Vec::new();
+    for client in CLIENTS {
+        let answer = match player(client, video_id) {
+            Err(e) if e.to_lowercase().contains("bot") || e.to_lowercase().contains("login_required") => {
+                // YouTube doubts this visitor id: get a fresh one, try once more.
+                forget_visitor(client);
+                player(client, video_id)
+            }
+            other => other,
+        };
+        let (v, cpn) = match answer {
+            Ok(x) => x,
+            Err(e) => {
+                reasons.push(format!("{}: {e}", client.name));
+                continue;
+            }
+        };
+        match pick_audio(&v, &cpn, data_saver, client) {
+            Ok(link) => {
+                if serves_whole_song(&link) {
+                    return Ok(link);
+                }
+                reasons.push(format!("{}: link stops early", client.name));
+            }
+            Err(e) => reasons.push(format!("{}: {e}", client.name)),
+        }
+    }
+    Err(reasons.into_iter().next().unwrap_or_else(|| "no stream".into()))
+}
+
+/// Some links answer 403 past the first megabyte. Ask for the last byte.
+fn serves_whole_song(link: &Resolved) -> bool {
+    let byte = match link.size {
+        Some(s) if s > 1 => s - 1,
+        _ => 2 * 1024 * 1024,
+    };
+    let mut req = crate::net::media_agent().get(&link.url).header("Range", &format!("bytes={byte}-{byte}"));
+    for (k, v) in &link.headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    match req.config().http_status_as_error(false).build().call() {
+        Ok(r) => r.status().is_success() || (link.size.is_none() && r.status().as_u16() == 416),
+        Err(_) => false,
+    }
 }
 
 /// Choose the AAC (.m4a) audio stream from a player response.
-fn pick_audio(player: &Value, cpn: &str, data_saver: bool) -> Result<Resolved, String> {
-    let status = player.pointer("/playabilityStatus/status").and_then(Value::as_str).unwrap_or("");
-    if status != "OK" {
-        let reason = player
-            .pointer("/playabilityStatus/reason")
-            .and_then(Value::as_str)
-            .unwrap_or(if status.is_empty() { "no player response" } else { status });
-        return Err(format!("YouTube: {reason}"));
-    }
+fn pick_audio(player: &Value, cpn: &str, data_saver: bool, client: &Client) -> Result<Resolved, String> {
     let formats = player
         .pointer("/streamingData/adaptiveFormats")
         .and_then(Value::as_array)
         .ok_or("no streams")?;
-    // AAC audio with a direct URL (no cipher).
+    // AAC audio with a direct URL (no cipher). (tunebox's decoder has no Opus.)
     let mut aac: Vec<&Value> = formats
         .iter()
         .filter(|f| {
@@ -135,8 +315,7 @@ fn pick_audio(player: &Value, cpn: &str, data_saver: bool) -> Result<Resolved, S
     if aac.is_empty() {
         return Err("no direct AAC stream".into());
     }
-    let bitrate = |f: &&Value| f.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
-    aac.sort_by_key(bitrate);
+    aac.sort_by_key(|f| f.get("bitrate").and_then(Value::as_u64).unwrap_or(0));
     // Skip dubbed / descriptive tracks when there's an original one.
     let original: Vec<&Value> = aac
         .iter()
@@ -147,16 +326,29 @@ fn pick_audio(player: &Value, cpn: &str, data_saver: bool) -> Result<Resolved, S
     let f = if data_saver { pool.first() } else { pool.last() }.ok_or("no stream")?;
 
     let mut url = f.get("url").and_then(Value::as_str).unwrap_or_default().to_string();
-    url.push_str("&cpn=");
-    url.push_str(cpn);
-    let size = f.get("contentLength").and_then(Value::as_str).and_then(|s| s.parse::<u64>().ok());
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let expires = url
-        .split(['?', '&'])
-        .find_map(|kv| kv.strip_prefix("expire="))
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(now + 5 * 3600);
-    Ok(Resolved { url, headers: vec![("User-Agent".into(), user_agent())], size, expires })
+    if !url.contains("cpn=") {
+        url.push_str("&cpn=");
+        url.push_str(cpn);
+    }
+    let size = f
+        .get("contentLength")
+        .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()));
+    let lifetime = player
+        .pointer("/streamingData/expiresInSeconds")
+        .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
+        .unwrap_or(5 * 3600);
+    let loudness_db = f
+        .get("loudnessDb")
+        .and_then(Value::as_f64)
+        .or_else(|| player.pointer("/playerConfig/audioConfig/loudnessDb").and_then(Value::as_f64));
+    Ok(Resolved {
+        url,
+        headers: vec![("User-Agent".into(), client.user_agent.into())],
+        size,
+        expires: now_unix() + lifetime.saturating_sub(60),
+        loudness_db,
+        client: client.name.into(),
+    })
 }
 
 #[cfg(test)]
@@ -167,21 +359,36 @@ mod tests {
     fn picks_best_original_aac() {
         let p = json!({
             "playabilityStatus": { "status": "OK" },
-            "streamingData": { "adaptiveFormats": [
+            "playerConfig": { "audioConfig": { "loudnessDb": -3.5 } },
+            "streamingData": { "expiresInSeconds": "21540", "adaptiveFormats": [
                 { "itag": 251, "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 140000, "url": "https://x/opus" },
-                { "itag": 139, "mimeType": "audio/mp4; codecs=\"mp4a.40.5\"", "bitrate": 50000, "url": "https://x/139?expire=4102444800", "contentLength": "1200000" },
-                { "itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 130000, "url": "https://x/140?expire=4102444800", "contentLength": "3400000" },
+                { "itag": 139, "mimeType": "audio/mp4; codecs=\"mp4a.40.5\"", "bitrate": 50000, "url": "https://x/139?a=1", "contentLength": "1200000" },
+                { "itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 130000, "url": "https://x/140?a=1", "contentLength": "3400000" },
                 { "itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 131000, "url": "https://x/dub", "audioTrack": { "audioIsDefault": false } },
                 { "itag": 18, "mimeType": "video/mp4", "bitrate": 500000, "url": "https://x/video" }
             ]}
         });
-        let r = pick_audio(&p, "CPN", false).unwrap();
+        let r = pick_audio(&p, "CPN", false, &VISION_OS).unwrap();
         assert!(r.url.starts_with("https://x/140") && r.url.ends_with("&cpn=CPN"));
         assert_eq!(r.size, Some(3_400_000));
-        assert_eq!(r.expires, 4102444800);
-        let small = pick_audio(&p, "CPN", true).unwrap();
+        assert_eq!(r.loudness_db, Some(-3.5));
+        assert!(r.expires > now_unix() + 21000);
+        assert_eq!(r.headers[0].1, VISION_OS.user_agent);
+        let small = pick_audio(&p, "CPN", true, &IPAD_OS).unwrap();
         assert!(small.url.starts_with("https://x/139"));
-        let bad = json!({ "playabilityStatus": { "status": "LOGIN_REQUIRED", "reason": "Sign in" } });
-        assert_eq!(pick_audio(&bad, "c", false).unwrap_err(), "YouTube: Sign in");
+    }
+
+    #[test]
+    fn contexts_match_each_client() {
+        let v = VISION_OS.context(Some("Cgt1"));
+        assert_eq!(v["client"]["clientName"], "VISIONOS");
+        assert_eq!(v["client"]["platform"], "MOBILE");
+        assert_eq!(v["client"]["visitorData"], "Cgt1");
+        let i = IPAD_OS.context(None);
+        assert_eq!(i["client"]["deviceModel"], "iPad7,6");
+        assert!(i["client"].get("clientScreen").is_none());
+        let a = ANDROID.context(None);
+        assert_eq!(a["client"]["androidSdkVersion"], 36);
+        assert!(a.get("request").is_some());
     }
 }

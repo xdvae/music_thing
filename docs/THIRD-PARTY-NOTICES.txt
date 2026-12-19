@@ -34,3 +34,17 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 Inter and JetBrains Mono fonts (built into tunebox)
 https://github.com/rsms/inter  ·  https://github.com/JetBrains/JetBrainsMono
 SIL Open Font License 1.1 — full text in the source repository under assets/fonts.
+
+------------------------------------------------------------------------
+TuneboxBraille font (built into tunebox)
+The Braille block of DejaVu Sans, re-spaced to match JetBrains Mono.
+https://dejavu-fonts.github.io
+Bitstream Vera / DejaVu font licence — full text in the source repository
+at assets/fonts/TuneboxBraille-LICENSE.txt.
+
+------------------------------------------------------------------------
+Online services tunebox talks to (no code from them is included)
+YouTube / YouTube Music, BetterLyrics (lyrics-api.boidu.dev), Unison
+(unison.betterlyrics.org), LRCLIB (lrclib.net), SimpMusic lyrics
+(api-lyrics.simpmusic.org), NetEase Cloud Music, and Spotify (only when you
+import, using your own Spotify app or public pages).

@@ -1,6 +1,6 @@
 [package]
 name = "tunebox"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 description = "A tiny desktop music player: search YouTube Music, play the audio."
 
@@ -19,6 +19,8 @@ directories = "6.0.0"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 fastrand = "2.5.0"
+# SHA-256 for the Spotify sign-in (PKCE); already part of the TLS stack.
+ring = "0.17"
 
 [profile.release]
 opt-level = 3

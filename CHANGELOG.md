@@ -1,5 +1,37 @@
 # Changelog
 
+## v1.1.0
+
+**Playback**
+- Instant play rebuilt the way Mochy Desktop does it: stream links from YouTube's visionOS app first, then the iPad and Android apps, each checked to serve the whole song. Audio downloads in 1 MB range requests, and a link that stops working mid-song is refreshed and picks up from the same byte.
+- Crossfade (2, 4, 6, 8 or 12 s).
+- Skip silence: long quiet gaps inside songs are skipped, and the clock and lyrics stay in sync.
+- Even out volume using YouTube's loudness data.
+- Equaliser presets: bass boost, bass + treble, vocals, treble, warm.
+- Remember shuffle between restarts. With shuffle on, the next song is picked in advance, so it preloads and crossfades too.
+- Songs keep changing on time while the window is minimized.
+
+**Lyrics**
+- Six free sources, asked at once: BetterLyrics, Unison, LRCLIB, SimpMusic, NetEase and YouTube Music. Word-by-word lyrics win over line-synced ones, and line-synced lyrics win over plain text. You can choose one source in Settings.
+- Word-by-word karaoke highlighting.
+- The lyrics scroll with the song, and you can scroll them yourself (following resumes after a few seconds, or press `↓ now`). Click a line to jump to it.
+- Lyrics size setting.
+
+**Import from Spotify** (new page)
+- Paste a playlist or album link, drop or open a Spotify data export (`YourLibrary.json`, `Playlist1.json`), an Exportify CSV or an "Artist - Title" list, or sign in with your own Spotify app for every liked song.
+- Each song is matched on YouTube Music by title, artist and length, then added to Liked songs. Songs that couldn't be matched are listed so you can search for them.
+
+**Look**
+- Full-colour ASCII covers in each picture's own colours (can be turned off).
+- New ASCII styles: detailed, braille and dither, seven in all. Settings shows a live preview of each style.
+- Every screen now resizes properly: icon-only sidebar on narrow windows, grids that reflow, a compact Now Playing screen, and a bottom bar that keeps what fits. The minimum window size is now 560 × 440.
+- Settings rows wrap instead of overlapping, and the settings page is no longer cut off at the bottom.
+- Light song colours get dark text on the home card, so it stays readable.
+
+**Memory**
+- Uses less RAM: big system fonts for other scripts load only when a song needs them, ASCII art uses a few fixed text sizes, covers take less memory, and stream buffers are sized to the song.
+
+
 ## v1.0.0: first public release
 
 **Playback**

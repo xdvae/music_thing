@@ -7,9 +7,10 @@ mod lyrics;
 mod net;
 mod resolve;
 mod settings;
+mod spotify;
 mod store;
 mod stream;
-mod tap;
+mod fx;
 mod theme;
 mod track;
 mod ui;
@@ -28,7 +29,8 @@ use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 use resolve::Resolver;
 use settings::Settings;
 use stream::Stream;
-use tap::{Levels, Tap};
+use fx::{Fx, FxCtl, FxGlobal};
+use std::sync::atomic::{AtomicBool, Ordering};
 use track::{Album, Track};
 
 fn main() -> eframe::Result {
@@ -42,7 +44,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("tunebox")
             .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([980.0, 640.0])
+            .with_min_inner_size([560.0, 440.0])
             .with_icon(Arc::new(
                 eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/icon-256.png")).unwrap_or_default(),
             ))
@@ -148,6 +150,8 @@ pub enum View {
     Downloads,
     History,
     Settings,
+    /// Bring songs over from Spotify.
+    Import,
 }
 
 impl View {
@@ -186,15 +190,17 @@ pub struct Suggest {
 }
 
 enum SeekCmd {
-    Seek { req: u64, to: Duration },
+    Seek { req: u64, deck: usize, to: Duration },
     /// The whole song is in memory now: reopen it as seekable, then seek.
-    Rebuild { req: u64, to: Duration, stream: Arc<Stream>, paused: bool },
+    Rebuild { req: u64, deck: usize, to: Duration, stream: Arc<Stream>, paused: bool, ctl: Arc<FxCtl> },
 }
 
+/// Two players on one output, so one song can fade out while the next
+/// fades in (crossfade). `deck` in App says which one is playing now.
 struct Audio {
     // The device sink must stay alive for sound to keep coming out.
     _sink: MixerDeviceSink,
-    player: Arc<Player>,
+    decks: [Arc<Player>; 2],
 }
 
 /// Holding an arrow key: where the scrub preview is.
@@ -250,7 +256,19 @@ pub struct App {
     pub pending_seek: Option<(Duration, Instant)>,
     pub shuffle: bool,
     pub repeat: Repeat,
-    pub levels: Arc<Levels>,
+    /// Shared audio settings + visualizer levels.
+    pub fx: Arc<FxGlobal>,
+    deck: usize,
+    deck_ctl: [Option<Arc<FxCtl>>; 2],
+    /// Crossfading: the deck fading out, when it started, how long.
+    fading: Option<(usize, Instant, f32, Option<Arc<Stream>>)>,
+    /// Set just before play_at when the next song should fade in.
+    crossfade_in: Option<f32>,
+    xfade_call: bool,
+    shuffle_pick: std::cell::Cell<Option<((usize, usize), usize)>>,
+    /// True while something plays, so a background ticker keeps the app
+    /// logic running even when the window is minimized.
+    playing_flag: Arc<AtomicBool>,
     pub viz: Vec<f32>,
     pub seek_drag: Option<f32>,
     pub scrub: Option<Scrub>,
@@ -269,6 +287,13 @@ pub struct App {
     pub ytdlp_info: String,
     pub confirm: Option<(&'static str, Instant)>,
 
+    // Spotify import
+    pub import: Option<Arc<spotify::Job>>,
+    pub import_link: String,
+    pub import_path: String,
+    /// When the user last scrolled the lyrics by hand (auto-follow pauses).
+    pub lyrics_scrolled: Option<Instant>,
+
     pub status: String,
     pub status_at: Instant,
     pub started: Instant,
@@ -281,7 +306,8 @@ impl App {
         theme::install_fonts(&cc.egui_ctx);
         theme::style(&cc.egui_ctx);
         theme::set_accent(settings.accent);
-        art::set_charset(settings.charset);
+        art::set_style(settings.charset);
+        art::set_full_colour(settings.full_colour);
         cc.egui_ctx.set_zoom_factor(settings.ui_scale);
         let (tx, rx) = channel();
 
@@ -290,8 +316,9 @@ impl App {
         let audio = match DeviceSinkBuilder::open_default_sink() {
             Ok(mut sink) => {
                 sink.log_on_drop(false);
-                let player = Arc::new(Player::connect_new(sink.mixer()));
-                Some(Audio { _sink: sink, player })
+                let a = Arc::new(Player::connect_new(sink.mixer()));
+                let b = Arc::new(Player::connect_new(sink.mixer()));
+                Some(Audio { _sink: sink, decks: [a, b] })
             }
             Err(e) => {
                 status = format!("no audio output device: {e}");
@@ -344,13 +371,24 @@ impl App {
             pending_seek: None,
             shuffle: false,
             repeat: Repeat::Off,
-            levels: Arc::default(),
+            fx: Arc::default(),
+            deck: 0,
+            deck_ctl: [None, None],
+            fading: None,
+            crossfade_in: None,
+            xfade_call: false,
+            shuffle_pick: std::cell::Cell::new(None),
+            playing_flag: Arc::default(),
             viz: vec![0.0; 26],
             seek_drag: None,
             scrub: None,
             play_started: None,
             lyrics: HashMap::new(),
             np_tab: NpTab::Similar,
+            import: None,
+            import_link: String::new(),
+            import_path: String::new(),
+            lyrics_scrolled: None,
             similar: HashMap::new(),
             resume_at: None,
             resuming: None,
@@ -363,7 +401,12 @@ impl App {
             started: Instant::now(),
             frames: 0,
         };
+        app.apply_fx_settings();
+        if app.settings.keep_shuffle {
+            app.shuffle = app.lib.shuffle;
+        }
         app.start_seeker();
+        app.start_ticker();
         app.apply_volume();
         app.restore_session();
         app.load_recs();
@@ -434,11 +477,42 @@ impl App {
         self.status_at = Instant::now();
     }
 
+    /// The player for the song playing now.
+    fn player(&self) -> Option<&Arc<Player>> {
+        self.audio.as_ref().map(|a| &a.decks[self.deck])
+    }
+
     pub fn apply_volume(&self) {
         if let Some(a) = &self.audio {
             let v = self.lib.volume.clamp(0.0, 1.0);
-            a.player.set_volume(v * v); // squared feels natural
+            for d in &a.decks {
+                d.set_volume(v * v); // squared feels natural
+            }
         }
+    }
+
+    pub fn apply_fx_settings(&self) {
+        self.fx.normalize.store(self.settings.normalize, Ordering::Relaxed);
+        self.fx.skip_silence.store(self.settings.skip_silence, Ordering::Relaxed);
+        self.fx.set_eq(self.settings.eq_preset);
+    }
+
+    /// While a song plays, wake the app logic a few times a second even if
+    /// the window is minimized (so the next song still starts on time).
+    fn start_ticker(&self) {
+        let (flag, ctx) = (self.playing_flag.clone(), self.ctx.clone());
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(250));
+            if flag.load(Ordering::Relaxed) {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Wrap a decoded song in the effects chain (volume evening, fades, EQ,
+    /// skip silence, visualizer levels).
+    fn wrap(&self, src: BoxSource, ctl: Arc<FxCtl>, loudness: Option<f64>) -> Fx<BoxSource> {
+        Fx::new(src, self.fx.clone(), ctl, loudness)
     }
 
     pub fn change_volume(&mut self, delta: f32) {
@@ -683,8 +757,8 @@ impl App {
 
     fn start_seeker(&mut self) {
         let Some(a) = &self.audio else { return };
-        let player = a.player.clone();
-        let levels = self.levels.clone();
+        let decks = a.decks.clone();
+        let fxg = self.fx.clone();
         let (stx, srx) = channel::<SeekCmd>();
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         // Seeking waits for the audio thread to confirm, which can take a
@@ -697,18 +771,19 @@ impl App {
                     cmd = newer;
                 }
                 match cmd {
-                    SeekCmd::Seek { req, to } => {
-                        let _ = player.try_seek(to);
+                    SeekCmd::Seek { req, deck, to } => {
+                        let _ = decks[deck].try_seek(to);
                         let _ = tx.send(Msg::Seeked { req, rebuilt: false });
                     }
-                    SeekCmd::Rebuild { req, to, stream, paused } => {
+                    SeekCmd::Rebuild { req, deck, to, stream, paused, ctl } => {
                         if let Ok(src) = open_complete(&stream) {
-                            player.clear();
-                            player.append(Tap::new(src, levels.clone()));
+                            let p = &decks[deck];
+                            p.clear();
+                            p.append(Fx::new(src, fxg.clone(), ctl, stream.loudness()));
                             if !paused {
-                                player.play();
+                                p.play();
                             }
-                            let _ = player.try_seek(to);
+                            let _ = p.try_seek(to);
                         }
                         let _ = tx.send(Msg::Seeked { req, rebuilt: true });
                     }
@@ -717,6 +792,19 @@ impl App {
             }
         });
         self.seeker = Some(stx);
+    }
+
+    /// Start the next song fading in over the end of this one.
+    fn crossfade_to(&mut self, next: usize, secs: f32) {
+        let old = self.deck;
+        if let Some(c) = &self.deck_ctl[old] {
+            c.fade_to(0.0, secs);
+        }
+        self.fading = Some((old, Instant::now(), secs, self.current.take()));
+        self.deck = 1 - old;
+        self.crossfade_in = Some(secs);
+        self.xfade_call = true;
+        self.play_at(self.queue.clone(), next);
     }
 
     /// Play `queue[pos]`: from a downloaded file, from a link looked up in
@@ -746,10 +834,25 @@ impl App {
         self.seek_drag = None;
         self.scrub = None;
 
-        if let Some(a) = &self.audio {
-            a.player.clear();
+        // only the play_at call made by crossfade_to may fade in
+        let crossfading = self.crossfade_in.is_some() && std::mem::take(&mut self.xfade_call);
+        if !crossfading {
+            self.crossfade_in = None;
         }
-        self.levels.clear();
+        if let Some(a) = &self.audio {
+            if crossfading {
+                a.decks[self.deck].clear();
+            } else {
+                // a normal change: stop both decks (ends any crossfade)
+                for d in &a.decks {
+                    d.clear();
+                }
+                if let Some((_, _, _, Some(st))) = self.fading.take() {
+                    st.cancel();
+                }
+            }
+        }
+        self.fx.clear_levels();
         self.state = State::Loading;
         self.now = Some(track.clone());
         self.duration = track.duration_secs.map(Duration::from_secs);
@@ -832,24 +935,35 @@ impl App {
     }
 
     fn start_source(&mut self, src: BoxSource, seekable: bool) {
-        let Some(a) = &self.audio else { return };
+        if self.audio.is_none() {
+            return;
+        }
         if let Some(d) = src.total_duration() {
             self.duration = Some(d);
         }
-        a.player.clear();
-        a.player.append(Tap::new(src, self.levels.clone()));
+        let fade = self.crossfade_in.take();
+        let ctl = FxCtl::new(if fade.is_some() { 0.0 } else { 1.0 });
+        if let Some(secs) = fade {
+            ctl.fade_to(1.0, secs);
+        }
+        let loudness = self.current.as_ref().and_then(|s| s.loudness());
+        let wrapped = self.wrap(src, ctl.clone(), loudness);
+        self.deck_ctl[self.deck] = Some(ctl);
+        let Some(p) = self.player().cloned() else { return };
+        p.clear();
+        p.append(wrapped);
         self.seekable = seekable;
         self.state = State::Playing;
         match self.resuming {
             // A downloaded file can jump straight there.
             Some((at, _)) if seekable => {
-                a.player.play();
+                p.play();
                 self.resuming = None;
                 self.seek(at);
             }
             // Streaming: stay paused until enough is loaded to jump (see poll).
-            Some(_) => a.player.pause(),
-            None => a.player.play(),
+            Some(_) => p.pause(),
+            None => p.play(),
         }
         if let Some(t) = self.play_started.take() {
             log_timing(t.elapsed());
@@ -857,7 +971,7 @@ impl App {
     }
 
     pub fn is_paused(&self) -> bool {
-        self.audio.as_ref().is_none_or(|a| a.player.is_paused())
+        self.player().is_none_or(|p| p.is_paused())
     }
 
     pub fn position(&self) -> Duration {
@@ -874,8 +988,12 @@ impl App {
                 return to;
             }
         }
-        match &self.audio {
-            Some(a) if self.state == State::Playing => a.player.get_pos(),
+        match self.player() {
+            Some(p) if self.state == State::Playing => {
+                // add back any silence that was skipped, so the clock (and
+                // synced lyrics) stay right
+                p.get_pos() + self.deck_ctl[self.deck].as_ref().map(|c| c.skipped()).unwrap_or_default()
+            }
             _ => Duration::ZERO,
         }
     }
@@ -902,10 +1020,10 @@ impl App {
             State::Playing if self.resuming.is_some() => {}
             State::Playing => {
                 if let Some(a) = &self.audio {
-                    if a.player.is_paused() {
-                        a.player.play();
-                    } else {
-                        a.player.pause();
+                    let paused = a.decks[self.deck].is_paused();
+                    // both decks, so a crossfade pauses as a whole
+                    for d in &a.decks {
+                        if paused { d.play() } else { d.pause() }
                     }
                 }
             }
@@ -933,12 +1051,15 @@ impl App {
         let Some(tx) = self.seeker.clone() else { return };
         self.seek_req += 1;
         let req = self.seek_req;
+        let deck = self.deck;
         if self.seekable {
-            let _ = tx.send(SeekCmd::Seek { req, to });
+            let _ = tx.send(SeekCmd::Seek { req, deck, to });
         } else {
             match self.current.clone() {
                 Some(s) if s.is_complete() => {
-                    let _ = tx.send(SeekCmd::Rebuild { req, to, stream: s, paused: self.is_paused() });
+                    let ctl = FxCtl::new(1.0);
+                    self.deck_ctl[deck] = Some(ctl.clone());
+                    let _ = tx.send(SeekCmd::Rebuild { req, deck, to, stream: s, paused: self.is_paused(), ctl });
                 }
                 _ => {
                     self.set_status("still loading — you can seek in a moment");
@@ -959,10 +1080,18 @@ impl App {
             return None;
         }
         if self.shuffle && self.queue.len() > 1 {
+            // picked once per song, so preloading and crossfade know what's next
+            let key = (self.queue_pos, self.queue.len());
+            if let Some((k, i)) = self.shuffle_pick.get() {
+                if k == key {
+                    return Some(i);
+                }
+            }
             let mut i = fastrand::usize(..self.queue.len());
             if i == self.queue_pos {
                 i = (i + 1) % self.queue.len();
             }
+            self.shuffle_pick.set(Some((key, i)));
             return Some(i);
         }
         if self.queue_pos + 1 < self.queue.len() {
@@ -997,11 +1126,11 @@ impl App {
     /// Nothing left in the queue: keep going with similar songs (if that's
     /// on), otherwise stop cleanly.
     fn queue_ran_out(&mut self) {
-        if let Some(a) = &self.audio {
-            a.player.clear();
+        if let Some(p) = self.player() {
+            p.clear();
         }
         self.state = State::Idle;
-        self.levels.clear();
+        self.fx.clear_levels();
         self.pending_seek = None;
         let Some(last) = self.now.clone() else { return };
         if self.settings.autoplay_radio {
@@ -1032,13 +1161,57 @@ impl App {
     }
 
     fn on_track_end(&mut self) {
-        self.levels.clear();
+        self.fx.clear_levels();
         if self.repeat == Repeat::One {
             self.play_at(self.queue.clone(), self.queue_pos);
         } else if self.next_index().is_some() {
             self.next();
         } else {
             self.queue_ran_out();
+        }
+    }
+
+    pub fn start_import(&mut self, source: spotify::Source) {
+        if let Some(j) = &self.import {
+            j.stop.store(true, Ordering::Relaxed);
+        }
+        let ctx = self.ctx.clone();
+        self.import = Some(spotify::start(source, move || ctx.request_repaint()));
+    }
+
+    /// Put finished (or stopped) import results into Liked songs, keeping
+    /// the source's order at the top.
+    fn apply_import(&mut self) {
+        let Some(job) = self.import.clone() else { return };
+        let mut st = job.lock();
+        let finished = st.phase == spotify::Phase::Done;
+        if !finished || st.applied {
+            return;
+        }
+        st.applied = true;
+        let found: Vec<Track> = st.results.iter().flatten().cloned().collect();
+        drop(st);
+        let mut added = 0;
+        let mut fresh: Vec<Track> = Vec::new();
+        for t in found {
+            if !self.lib.is_liked(&t.id) && !fresh.iter().any(|f| f.id == t.id) {
+                fresh.push(t);
+                added += 1;
+            }
+        }
+        fresh.extend(std::mem::take(&mut self.lib.liked));
+        self.lib.liked = fresh;
+        self.lib.save();
+        if added > 0 {
+            self.set_status(format!("added {added} songs to Liked songs"));
+        }
+    }
+
+    pub fn toggle_shuffle(&mut self) {
+        self.shuffle = !self.shuffle;
+        if self.settings.keep_shuffle {
+            self.lib.shuffle = self.shuffle;
+            self.lib.save();
         }
     }
 
@@ -1084,7 +1257,7 @@ impl App {
     /// one so it plays without a gap. Nothing is saved to disk.
     fn stream_ahead(&mut self) {
         let Some(cur) = &self.current else { return };
-        if !cur.is_finished() || self.shuffle || self.repeat == Repeat::One {
+        if !cur.is_finished() || self.repeat == Repeat::One {
             return;
         }
         let Some(next) = self.next_index().and_then(|i| self.queue.get(i)).cloned() else { return };
@@ -1151,9 +1324,16 @@ impl App {
         }
         self.lyrics.insert(t.id.clone(), LyricsState::Loading);
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let only = self.settings.lyrics_source();
         std::thread::spawn(move || {
-            let lyrics = lyrics::fetch(&t);
-            let _ = tx.send(Msg::Lyrics { id: t.id, lyrics });
+            let id = t.id.clone();
+            let (tx2, ctx2, id2) = (tx.clone(), ctx.clone(), id.clone());
+            lyrics::fetch_all(&t, only, move |l| {
+                let _ = tx2.send(Msg::Lyrics { id: id2.clone(), lyrics: l });
+                ctx2.request_repaint();
+            });
+            // all sources done: let the app know, even if nobody had any
+            let _ = tx.send(Msg::Lyrics { id, lyrics: lyrics::Lyrics::None });
             ctx.request_repaint();
         });
     }
@@ -1162,7 +1342,9 @@ impl App {
 
     pub fn settings_changed(&mut self) {
         theme::set_accent(self.settings.accent);
-        art::set_charset(self.settings.charset);
+        art::set_style(self.settings.charset);
+        art::set_full_colour(self.settings.full_colour);
+        self.apply_fx_settings();
         self.ctx.set_zoom_factor(self.settings.ui_scale);
         self.settings.save();
     }
@@ -1328,7 +1510,14 @@ impl App {
                     }
                 }
                 Msg::Lyrics { id, lyrics } => {
-                    self.lyrics.insert(id, LyricsState::Done(lyrics));
+                    // keep the best answer so far; "None" only marks the end of the search
+                    let better = match self.lyrics.get(&id) {
+                        Some(LyricsState::Done(old)) => lyrics.rank() > old.rank(),
+                        _ => true,
+                    };
+                    if better {
+                        self.lyrics.insert(id, LyricsState::Done(lyrics));
+                    }
                 }
                 Msg::Saved { track, result } => match result {
                     Ok(p) => {
@@ -1359,15 +1548,17 @@ impl App {
                     if let Some(tx) = &self.seeker {
                         if let Some(s) = self.current.clone() {
                             self.seek_req += 1;
-                            let _ = tx.send(SeekCmd::Rebuild { req: self.seek_req, to: at, stream: s, paused: false });
+                            let ctl = FxCtl::new(1.0);
+                            self.deck_ctl[self.deck] = Some(ctl.clone());
+                            let _ = tx.send(SeekCmd::Rebuild { req: self.seek_req, deck: self.deck, to: at, stream: s, paused: false, ctl });
                             self.pending_seek = Some((at, Instant::now()));
                         }
                     }
                 } else if since.elapsed() > Duration::from_secs(15) {
                     // Taking too long: just play from the start.
                     self.resuming = None;
-                    if let Some(a) = &self.audio {
-                        a.player.play();
+                    if let Some(p) = self.player() {
+                        p.play();
                     }
                 }
             } else if self.state == State::Idle {
@@ -1378,8 +1569,37 @@ impl App {
             self.save_session();
         }
 
+        // crossfade: start the next song before this one ends
+        let cf = self.settings.crossfade_secs as f32;
+        if cf > 0.0 && self.state == State::Playing && self.fading.is_none() && self.resuming.is_none() && self.pending_seek.is_none() && !self.is_paused() && self.repeat != Repeat::One {
+            if let (Some(d), Some(i)) = (self.duration, self.next_index()) {
+                let pos = self.position().as_secs_f32();
+                let rem = d.as_secs_f32() - pos;
+                if rem <= cf && rem > 0.5 && pos > cf {
+                    let next = &self.queue[i];
+                    let ready = self.lib.local_file(&next.id).is_some()
+                        || self.upcoming.as_ref().is_some_and(|u| u.track_id == next.id && (u.is_complete() || u.len() > 256 * 1024));
+                    if ready {
+                        self.crossfade_to(i, rem.min(cf));
+                    }
+                }
+            }
+        }
+        if let Some((deck, at, secs, _)) = &self.fading {
+            if at.elapsed().as_secs_f32() > secs + 0.25 {
+                let deck = *deck;
+                if let Some(p) = self.audio.as_ref().map(|a| &a.decks[deck]) {
+                    p.clear();
+                }
+                if let Some((_, _, _, Some(st))) = self.fading.take() {
+                    st.cancel();
+                }
+                self.deck_ctl[deck] = None;
+            }
+        }
+
         if self.state == State::Playing {
-            let ended = self.resuming.is_none() && self.audio.as_ref().is_some_and(|a| a.player.empty());
+            let ended = self.resuming.is_none() && self.player().is_some_and(|p| p.empty());
             if ended && self.pending_seek.is_none() {
                 self.on_track_end();
             }
@@ -1394,9 +1614,22 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Runs before each frame, and also while the window is minimized, so
+    /// songs keep changing on time in the background.
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll();
+        self.apply_import();
+        self.playing_flag.store(self.state != State::Idle, Ordering::Relaxed);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frames += 1;
-        self.poll();
+        theme::load_extra_fonts_if_needed(ui.ctx());
+        if (self.frames == 10 || self.frames % 300 == 0) && std::env::var_os("TUNEBOX_DEBUG").is_some() {
+            let (res, fill, galleys) = ui.ctx().fonts(|f| (f.font_image_resolution(), f.font_atlas_fill_ratio(), f.num_galleys_in_cache()));
+            eprintln!("[debug] font atlas {res:?} fill {:.0}% galleys {galleys}", fill * 100.0);
+        }
+        theme::note_text(&self.query);
         // Draw the UI; if a bug panics while drawing, keep the app alive and
         // say so instead of crashing.
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ui::draw(self, ui)));
