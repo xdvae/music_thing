@@ -1706,7 +1706,20 @@ impl eframe::App for App {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     fn on_exit(&mut self) {
+        self.shutdown();
+    }
+
+    #[cfg(target_os = "android")]
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown();
+    }
+}
+
+impl App {
+    /// Save and stop downloads when the app closes.
+    fn shutdown(&mut self) {
         self.save_session();
         if let Some(s) = self.current.take() {
             s.cancel();

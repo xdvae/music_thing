@@ -12,6 +12,7 @@ TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
 export CC_aarch64_linux_android="$TC/aarch64-linux-android$API-clang"
 export AR_aarch64_linux_android="$TC/llvm-ar"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+export CARGO_TERM_COLOR=never
 
 # On CI, failures are also printed as annotations (readable without logs).
 report() {

@@ -153,9 +153,8 @@ impl eframe::App for Shell {
         eframe::App::ui(&mut g.0, ui, frame);
     }
 
-    fn on_exit(&mut self) {
-        let mut g = self.app.lock().unwrap_or_else(|e| e.into_inner());
-        eframe::App::on_exit(&mut g.0);
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.app.lock().unwrap_or_else(|e| e.into_inner()).0.shutdown();
     }
 }
 
