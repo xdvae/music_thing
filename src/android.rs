@@ -163,9 +163,36 @@ pub fn set_now_playing(id: &str, title: &str, artist: &str, playing: bool, pos: 
 
 /// The app as eframe sees it on Android: the real `App` behind a lock, so a
 /// background thread can keep it going while Android isn't drawing frames.
+type Shared = Arc<Mutex<Option<SendApp>>>;
+
+/// The app, for saving from Java just before Android ends the process.
+static APP: OnceLock<Shared> = OnceLock::new();
+
+/// Save settings, library and where the song was (called from Java when
+/// the app goes to the background or is closed).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xdvae_tunebox_MainActivity_nativeSave(_env: JNIEnv, _class: JClass) {
+    let Some(app) = APP.get() else { return };
+    // never wait long: the UI thread may be holding it
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(400) {
+        if let Ok(mut g) = app.try_lock() {
+            if let Some(a) = g.as_mut() {
+                a.0.save_all();
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Shows the splash first, then builds the app (which takes a moment),
+/// so the screen never goes black between the system splash and the app.
 struct Shell {
-    app: Arc<Mutex<SendApp>>,
+    app: Shared,
     last_frame: Arc<Mutex<Instant>>,
+    splash: Option<egui::TextureHandle>,
+    frames: u32,
 }
 
 /// `App` only ever runs under the lock, one thread at a time.
@@ -175,9 +202,18 @@ unsafe impl Send for SendApp {}
 impl Shell {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let _ = EGUI_CTX.set(cc.egui_ctx.clone());
-        let app = Arc::new(Mutex::new(SendApp(App::new(cc))));
-        let last_frame = Arc::new(Mutex::new(Instant::now()));
-        let (a, lf) = (app.clone(), last_frame.clone());
+        let splash = image::load_from_memory(include_bytes!("../assets/icon/mark-512.png")).ok().map(|i| {
+            let i = i.to_rgba8();
+            let size = [i.width() as usize, i.height() as usize];
+            cc.egui_ctx.load_texture("splash", egui::ColorImage::from_rgba_unmultiplied(size, i.as_raw()), egui::TextureOptions::LINEAR)
+        });
+        let app: Shared = Arc::new(Mutex::new(None));
+        let _ = APP.set(app.clone());
+        Self { app, last_frame: Arc::new(Mutex::new(Instant::now())), splash, frames: 0 }
+    }
+
+    fn start_pump(&self) {
+        let (a, lf) = (self.app.clone(), self.last_frame.clone());
         static SAVED: AtomicBool = AtomicBool::new(false);
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_millis(250));
@@ -188,30 +224,60 @@ impl Shell {
             }
             // In the background: no frames, so run the app's logic here.
             if let Ok(mut g) = a.try_lock() {
-                g.0.background_tick();
-                if !SAVED.swap(true, Ordering::Relaxed) {
-                    g.0.save_all();
+                if let Some(app) = g.as_mut() {
+                    app.0.background_tick();
+                    if !SAVED.swap(true, Ordering::Relaxed) {
+                        app.0.save_all();
+                    }
                 }
             }
         });
-        Self { app, last_frame }
+    }
+
+    /// The same picture as Android's splash screen: the logo in the middle.
+    fn draw_splash(&self, ui: &mut egui::Ui) {
+        let r = ui.max_rect();
+        ui.painter().rect_filled(r, egui::CornerRadius::ZERO, crate::theme::BG);
+        if let Some(t) = &self.splash {
+            let logo = egui::Rect::from_center_size(r.center(), egui::vec2(160.0, 160.0));
+            ui.painter().image(t.id(), logo, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+        }
     }
 }
 
 impl eframe::App for Shell {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let mut g = self.app.lock().unwrap_or_else(|e| e.into_inner());
-        eframe::App::logic(&mut g.0, ctx, frame);
+        if let Some(a) = g.as_mut() {
+            eframe::App::logic(&mut a.0, ctx, frame);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         *self.last_frame.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        self.frames += 1;
+        let ready = self.app.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if !ready {
+            self.draw_splash(ui);
+            // build the app once the splash is on screen
+            if self.frames >= 2 {
+                let app = App::with_ctx(ui.ctx());
+                *self.app.lock().unwrap_or_else(|e| e.into_inner()) = Some(SendApp(app));
+                self.start_pump();
+            }
+            ui.ctx().request_repaint();
+            return;
+        }
         let mut g = self.app.lock().unwrap_or_else(|e| e.into_inner());
-        eframe::App::ui(&mut g.0, ui, frame);
+        if let Some(a) = g.as_mut() {
+            eframe::App::ui(&mut a.0, ui, frame);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.app.lock().unwrap_or_else(|e| e.into_inner()).0.shutdown();
+        if let Some(a) = self.app.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            a.0.shutdown();
+        }
     }
 }
 

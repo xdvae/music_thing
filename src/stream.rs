@@ -22,10 +22,108 @@ use crate::resolve::Resolved;
 use crate::track::Track;
 use crate::ytdlp;
 
+/// The bytes of a song in memory. When the size is known up front the
+/// buffer is the full size and filled in pieces (so a seek can download
+/// from the middle first); otherwise it just grows.
+#[derive(Default)]
+pub struct Buf {
+    bytes: Vec<u8>,
+    /// Downloaded byte ranges, sorted and merged.
+    have: Vec<(u64, u64)>,
+    /// Total size, when known (sparse mode).
+    size: Option<u64>,
+}
+
+impl Buf {
+    /// Bytes from the start with no gap.
+    pub fn prefix(&self) -> u64 {
+        match self.have.first() {
+            Some(&(0, e)) => e,
+            _ => 0,
+        }
+    }
+    /// End of the downloaded range that contains `pos`.
+    fn avail_end(&self, pos: u64) -> Option<u64> {
+        self.have.iter().find(|r| r.0 <= pos && pos < r.1).map(|r| r.1)
+    }
+    fn complete(&self) -> bool {
+        match self.size {
+            Some(sz) => self.have.len() == 1 && self.have[0] == (0, sz),
+            None => true,
+        }
+    }
+    fn append(&mut self, b: &[u8]) {
+        if self.size.is_some() {
+            if self.have.is_empty() {
+                // nothing arrived the fast way: start over as a growing buffer
+                *self = Buf::default();
+            } else {
+                let at = self.prefix();
+                self.write_at(at, b);
+                return;
+            }
+        }
+        let start = self.bytes.len() as u64;
+        self.bytes.extend_from_slice(b);
+        self.add(start, start + b.len() as u64);
+    }
+    fn write_at(&mut self, at: u64, b: &[u8]) {
+        let Some(sz) = self.size else {
+            if at == self.bytes.len() as u64 {
+                self.append(b);
+            }
+            return;
+        };
+        let end = (at + b.len() as u64).min(sz);
+        if at >= end {
+            return;
+        }
+        let n = (end - at) as usize;
+        self.bytes[at as usize..end as usize].copy_from_slice(&b[..n]);
+        self.add(at, end);
+    }
+    fn add(&mut self, a: u64, b: u64) {
+        if a >= b {
+            return;
+        }
+        self.have.push((a, b));
+        self.have.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(self.have.len());
+        for &(x, y) in &self.have {
+            match merged.last_mut() {
+                Some(last) if x <= last.1 => last.1 = last.1.max(y),
+                _ => merged.push((x, y)),
+            }
+        }
+        self.have = merged;
+    }
+    /// The first missing range at or after `from` (wrapping to the start).
+    fn gap_from(&self, from: u64) -> Option<(u64, u64)> {
+        let sz = self.size?;
+        let find = |from: u64| -> Option<(u64, u64)> {
+            let mut pos = from;
+            for &(a, b) in &self.have {
+                if b <= pos {
+                    continue;
+                }
+                if a > pos {
+                    return Some((pos, a));
+                }
+                pos = b;
+            }
+            (pos < sz).then_some((pos, sz))
+        };
+        find(from.min(sz)).or_else(|| find(0))
+    }
+}
+
 /// One song being streamed into memory.
 pub struct Stream {
     pub track_id: String,
-    data: Mutex<Vec<u8>>,
+    data: Mutex<Buf>,
+    /// Where a reader is waiting for bytes (the downloader jumps there).
+    want: Mutex<Option<u64>>,
+    index: Mutex<Option<Arc<Index>>>,
     grew: Condvar,
     done: AtomicBool,
     failed: AtomicBool,
@@ -41,18 +139,54 @@ impl Stream {
         *self.loudness.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Make room for a song of known size up front (one allocation, no regrowing).
-    pub fn reserve(&self, total: usize) {
+    /// The song's size is known: make it a full-size buffer that can be
+    /// filled in any order.
+    fn set_size(&self, total: u64) {
         let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        let need = total.saturating_sub(d.len());
-        d.reserve_exact(need.min(64 << 20));
+        if d.size.is_none() && d.bytes.is_empty() && total > 0 && total < (400 << 20) {
+            d.bytes = vec![0; total as usize];
+            d.size = Some(total);
+        }
     }
 
+    /// Bytes from the start with no gap.
     pub fn len(&self) -> usize {
-        self.data.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.data.lock().unwrap_or_else(|e| e.into_inner()).prefix() as usize
     }
     pub fn is_complete(&self) -> bool {
-        self.done.load(Ordering::Acquire) && !self.failed.load(Ordering::Acquire)
+        self.done.load(Ordering::Acquire) && !self.failed.load(Ordering::Acquire) && self.data.lock().unwrap_or_else(|e| e.into_inner()).complete()
+    }
+    /// Can jump to any point before it's all downloaded?
+    pub fn is_sparse(&self) -> bool {
+        self.data.lock().unwrap_or_else(|e| e.into_inner()).size.is_some()
+    }
+    fn take_want(&self) -> Option<u64> {
+        self.want.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+    fn peek_want(&self) -> Option<u64> {
+        *self.want.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Where each part of the song starts (fragmented .m4a), read from the
+    /// song's index once its first bytes are here.
+    pub fn index(&self) -> Option<Arc<Index>> {
+        if let Some(i) = self.index.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Some(i);
+        }
+        let idx = {
+            let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
+            let pre = d.prefix() as usize;
+            Index::parse(&d.bytes[..pre.min(d.bytes.len())])?
+        };
+        let idx = Arc::new(idx);
+        *self.index.lock().unwrap_or_else(|e| e.into_inner()) = Some(idx.clone());
+        Some(idx)
+    }
+
+    /// The song's header (everything before the first part).
+    pub fn init_bytes(&self, idx: &Index) -> Vec<u8> {
+        let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        d.bytes[..(idx.init_end as usize).min(d.bytes.len())].to_vec()
     }
     pub fn is_finished(&self) -> bool {
         self.done.load(Ordering::Acquire)
@@ -62,7 +196,7 @@ impl Stream {
     }
     /// A copy of the whole song (only once it's complete), for "download".
     pub fn bytes(&self) -> Option<Vec<u8>> {
-        self.is_complete().then(|| self.data.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        self.is_complete().then(|| self.data.lock().unwrap_or_else(|e| e.into_inner()).bytes.clone())
     }
 
     /// Stop yt-dlp and wake up any reader so it ends.
@@ -80,6 +214,11 @@ impl Stream {
         MemReader { s: self.clone(), pos: 0 }
     }
 
+    /// A reader starting at byte `pos`.
+    pub fn reader_at(self: &Arc<Self>, pos: u64) -> MemReader {
+        MemReader { s: self.clone(), pos }
+    }
+
     /// Wait until at least `min` bytes arrived (or the stream ended).
     /// `Ok(false)` = cancelled.
     pub fn wait_for(&self, min: usize, timeout: Duration) -> Result<bool, String> {
@@ -89,10 +228,11 @@ impl Stream {
             if self.cancelled.load(Ordering::Acquire) {
                 return Ok(false);
             }
-            if self.failed.load(Ordering::Acquire) && data.len() < min {
+            let have = data.prefix() as usize;
+            if self.failed.load(Ordering::Acquire) && have < min {
                 return Err(self.error().unwrap_or_else(|| "yt-dlp failed".into()));
             }
-            if data.len() >= min || (self.done.load(Ordering::Acquire) && !data.is_empty()) {
+            if have >= min || data.size.is_some_and(|sz| have as u64 >= sz) || (self.done.load(Ordering::Acquire) && have > 0) {
                 return Ok(true);
             }
             if self.done.load(Ordering::Acquire) {
@@ -125,6 +265,11 @@ pub struct MemReader {
 impl MemReader {
     /// Total size, once everything arrived.
     pub fn total_len(&self) -> Option<u64> {
+        let d = self.s.data.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sz) = d.size {
+            return Some(sz);
+        }
+        drop(d);
         self.s.is_complete().then(|| self.s.len() as u64)
     }
 }
@@ -137,12 +282,15 @@ impl Read for MemReader {
             if self.s.cancelled.load(Ordering::Acquire) {
                 return Ok(0);
             }
-            let pos = self.pos as usize;
-            if pos < data.len() {
-                let n = buf.len().min(data.len() - pos);
-                buf[..n].copy_from_slice(&data[pos..pos + n]);
+            if let Some(end) = data.avail_end(self.pos) {
+                let pos = self.pos as usize;
+                let n = buf.len().min(end as usize - pos);
+                buf[..n].copy_from_slice(&data.bytes[pos..pos + n]);
                 self.pos += n as u64;
                 return Ok(n);
+            }
+            if data.size.is_some_and(|sz| self.pos >= sz) {
+                return Ok(0);
             }
             if self.s.done.load(Ordering::Acquire) {
                 return Ok(0);
@@ -150,6 +298,10 @@ impl Read for MemReader {
             // Network stalled for a minute: end the song rather than hang.
             if stall > Duration::from_secs(60) {
                 return Ok(0);
+            }
+            if data.size.is_some() {
+                // ask the downloader to come here next
+                *self.s.want.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.pos);
             }
             let step = Duration::from_millis(250);
             data = self.s.grew.wait_timeout(data, step).unwrap().0;
@@ -268,21 +420,36 @@ fn fetch_direct(s: &Arc<Stream>, first: &Resolved) -> Result<(), String> {
     *s.loudness.lock().unwrap_or_else(|e| e.into_inner()) = first.loudness_db;
     let agent = crate::net::media_agent();
     let mut link = first.clone();
+    // where the next piece starts; with a known size the buffer can be
+    // filled out of order (a seek downloads from there first)
     let mut offset: u64 = 0;
     let mut retries = 0;
     let mut refreshes = 0;
     let mut buf = vec![0u8; 64 * 1024];
     if let Some(size) = link.size {
-        s.reserve(size as usize);
+        s.set_size(size);
     }
+    let sparse = s.is_sparse();
     loop {
         if s.cancelled.load(Ordering::Acquire) {
             return Err("cancelled".into());
         }
-        if link.size.is_some_and(|size| offset >= size) {
-            return Ok(());
-        }
-        let end = offset + CHUNK - 1;
+        let end = if sparse {
+            // jump to where a reader is waiting, else carry on (wrapping
+            // round to anything skipped); stop when every byte is here
+            if let Some(w) = s.take_want() {
+                offset = w;
+            }
+            let gap = s.data.lock().unwrap_or_else(|e| e.into_inner()).gap_from(offset);
+            let Some((a, b)) = gap else { return Ok(()) };
+            offset = a;
+            (a + CHUNK).min(b) - 1
+        } else {
+            if link.size.is_some_and(|size| offset >= size) {
+                return Ok(());
+            }
+            offset + CHUNK - 1
+        };
         let mut req = agent.get(&link.url).header("Range", &format!("bytes={offset}-{end}"));
         for (k, v) in &link.headers {
             req = req.header(k.as_str(), v.as_str());
@@ -290,15 +457,30 @@ fn fetch_direct(s: &Arc<Stream>, first: &Resolved) -> Result<(), String> {
         let before = offset;
         let res = req.call().map_err(|e| e.to_string()).and_then(|mut resp| {
             let status = resp.status().as_u16();
+            // 200 instead of 206: the server ignored the range and sends the
+            // whole file from the start
+            if status == 200 {
+                offset = 0;
+            }
             let mut reader = resp.body_mut().with_config().limit(u64::MAX).reader();
             loop {
                 if s.cancelled.load(Ordering::Acquire) {
                     return Err("cancelled".into());
                 }
+                // a reader is waiting somewhere else: go there now
+                if sparse && status == 206 && s.peek_want().is_some_and(|w| w < offset || w > offset + 256 * 1024) {
+                    return Ok(status);
+                }
                 match reader.read(&mut buf) {
                     Ok(0) => return Ok(status),
                     Ok(n) => {
-                        s.data.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&buf[..n]);
+                        let mut d = s.data.lock().unwrap_or_else(|e| e.into_inner());
+                        if sparse {
+                            d.write_at(offset, &buf[..n]);
+                        } else {
+                            d.append(&buf[..n]);
+                        }
+                        drop(d);
                         s.grew.notify_all();
                         offset += n as u64;
                     }
@@ -310,11 +492,21 @@ fn fetch_direct(s: &Arc<Stream>, first: &Resolved) -> Result<(), String> {
         match res {
             Ok(status) => {
                 retries = 0;
-                let got = offset - before;
-                // 200 instead of 206: the server ignored the range and sent
-                // the whole file.
-                if status == 200 && got > CHUNK {
-                    return Ok(());
+                let got = offset.saturating_sub(before);
+                if status == 200 && (got > CHUNK || offset > CHUNK) {
+                    if !sparse || s.data.lock().unwrap_or_else(|e| e.into_inner()).complete() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                if sparse {
+                    if got == 0 && s.peek_want().is_none() {
+                        retries += 1;
+                        if retries > 3 {
+                            return Err("empty response".into());
+                        }
+                    }
+                    continue;
                 }
                 if got == 0 || (link.size.is_none() && got < CHUNK) {
                     return if offset > 0 { Ok(()) } else { Err("empty response".into()) };
@@ -331,7 +523,7 @@ fn fetch_direct(s: &Arc<Stream>, first: &Resolved) -> Result<(), String> {
                 }
                 // The link has probably expired or been cut off: get a fresh
                 // one and carry on from the same byte.
-                if refreshes < 2 && offset > 0 {
+                if refreshes < 3 && s.len() > 0 {
                     refreshes += 1;
                     if let Ok(fresh) = crate::innertube::resolve(&s.track_id, false) {
                         if fresh.size == link.size || link.size.is_none() {
@@ -348,10 +540,138 @@ fn fetch_direct(s: &Arc<Stream>, first: &Resolved) -> Result<(), String> {
     }
 }
 
+/// Where the parts of a fragmented .m4a start, from its `sidx` box.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Index {
+    /// `ftyp` + `moov`: bytes 0..init_end.
+    pub init_end: u64,
+    /// (byte offset, start time in seconds) of each part.
+    pub parts: Vec<(u64, f64)>,
+}
+
+impl Index {
+    /// Read the top-level boxes at the start of the file up to `sidx`.
+    pub fn parse(b: &[u8]) -> Option<Index> {
+        let be32 = |i: usize| -> Option<u64> { Some(u32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?) as u64) };
+        let be64 = |i: usize| -> Option<u64> { Some(u64::from_be_bytes(b.get(i..i + 8)?.try_into().ok()?)) };
+        let mut pos = 0usize;
+        let mut init_end = None;
+        for _ in 0..16 {
+            let mut size = be32(pos)?;
+            let kind = b.get(pos + 4..pos + 8)?;
+            let mut head = 8;
+            if size == 1 {
+                size = be64(pos + 8)?;
+                head = 16;
+            }
+            if size < head as u64 {
+                return None;
+            }
+            if kind == b"sidx" {
+                let end = pos + size as usize;
+                if end > b.len() {
+                    return None;
+                }
+                let mut i = pos + head;
+                let version = *b.get(i)?;
+                i += 4; // version + flags
+                i += 4; // reference id
+                let timescale = be32(i)? as f64;
+                i += 4;
+                let (earliest, first_offset) = if version == 0 {
+                    let r = (be32(i)?, be32(i + 4)?);
+                    i += 8;
+                    r
+                } else {
+                    let r = (be64(i)?, be64(i + 8)?);
+                    i += 16;
+                    r
+                };
+                i += 2; // reserved
+                let count = u16::from_be_bytes(b.get(i..i + 2)?.try_into().ok()?) as usize;
+                i += 2;
+                if timescale <= 0.0 || count == 0 {
+                    return None;
+                }
+                let mut parts = Vec::with_capacity(count);
+                let mut off = end as u64 + first_offset;
+                let mut t = earliest as f64 / timescale;
+                for _ in 0..count {
+                    let r = be32(i)?;
+                    let dur = be32(i + 4)? as f64 / timescale;
+                    i += 12;
+                    if r >> 31 == 1 {
+                        return None; // nested index: not used by YouTube
+                    }
+                    parts.push((off, t));
+                    off += r & 0x7fff_ffff;
+                    t += dur;
+                }
+                return Some(Index { init_end: init_end.unwrap_or(pos as u64), parts });
+            }
+            if kind == b"moof" || kind == b"mdat" {
+                return None;
+            }
+            pos += size as usize;
+            if kind == b"moov" {
+                init_end = Some(pos as u64);
+            }
+        }
+        None
+    }
+
+    /// The part that holds `t` seconds: (byte offset, its start time).
+    pub fn part_for(&self, t: f64) -> (u64, f64) {
+        let i = self.parts.iter().rposition(|p| p.1 <= t + 0.01).unwrap_or(0);
+        self.parts[i]
+    }
+}
+
+/// The song's header followed by the song from some part onward, so a
+/// decoder can start in the middle of a song that's still downloading.
+pub struct PartReader {
+    head: Vec<u8>,
+    at: usize,
+    rest: MemReader,
+    read: u64,
+}
+
+impl PartReader {
+    pub fn new(s: &Arc<Stream>, idx: &Index, from: u64) -> PartReader {
+        PartReader { head: s.init_bytes(idx), at: 0, rest: s.reader_at(from), read: 0 }
+    }
+}
+
+impl Read for PartReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = if self.at < self.head.len() {
+            let n = buf.len().min(self.head.len() - self.at);
+            buf[..n].copy_from_slice(&self.head[self.at..self.at + n]);
+            self.at += n;
+            n
+        } else {
+            self.rest.read(buf)?
+        };
+        self.read += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for PartReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match pos {
+            SeekFrom::Current(0) => Ok(self.read),
+            _ => Err(io::Error::new(io::ErrorKind::Unsupported, "plays forward only")),
+        }
+    }
+}
+
 fn new_stream(id: &str) -> Arc<Stream> {
     Arc::new(Stream {
         track_id: id.to_string(),
-        data: Mutex::new(Vec::new()),
+        data: Mutex::new(Buf::default()),
+        want: Mutex::new(None),
+        index: Mutex::new(None),
         grew: Condvar::new(),
         done: AtomicBool::new(false),
         failed: AtomicBool::new(false),
@@ -411,7 +731,7 @@ fn copy_into(
         match out.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                s.data.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n]);
+                s.data.lock().unwrap_or_else(|e| e.into_inner()).append(&chunk[..n]);
                 s.grew.notify_all();
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -462,7 +782,9 @@ mod tests {
     fn test_stream() -> Arc<Stream> {
         Arc::new(Stream {
             track_id: "x".into(),
-            data: Mutex::new(Vec::new()),
+            data: Mutex::new(Buf::default()),
+            want: Mutex::new(None),
+            index: Mutex::new(None),
             grew: Condvar::new(),
             done: AtomicBool::new(false),
             failed: AtomicBool::new(false),
@@ -481,7 +803,7 @@ mod tests {
         let t = std::thread::spawn(move || {
             for i in 0..5u8 {
                 std::thread::sleep(Duration::from_millis(20));
-                w.data.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&[i; 100]);
+                w.data.lock().unwrap_or_else(|e| e.into_inner()).append(&[i; 100]);
                 w.grew.notify_all();
             }
             w.finish(None);
@@ -496,6 +818,79 @@ mod tests {
     }
 
     #[test]
+    fn sparse_buffer_fills_out_of_order() {
+        let s = test_stream();
+        s.set_size(1000);
+        let mut r = s.reader_at(600);
+        let w = s.clone();
+        let t = std::thread::spawn(move || {
+            // the reader asks for byte 600 first
+            for _ in 0..100 {
+                if w.peek_want() == Some(600) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let want = w.take_want().unwrap();
+            w.data.lock().unwrap().write_at(want, &[7u8; 400]);
+            w.grew.notify_all();
+            w.data.lock().unwrap().write_at(0, &[1u8; 600]);
+            w.finish(None);
+        });
+        let mut all = Vec::new();
+        r.read_to_end(&mut all).unwrap();
+        t.join().unwrap();
+        assert_eq!(all, vec![7u8; 400]);
+        assert!(s.is_complete());
+        assert_eq!(s.len(), 1000);
+        assert_eq!(s.data.lock().unwrap().gap_from(0), None);
+    }
+
+    #[test]
+    fn gaps_wrap_round() {
+        let mut b = Buf { bytes: vec![0; 100], have: vec![], size: Some(100) };
+        b.write_at(50, &[1; 50]);
+        assert_eq!(b.gap_from(60), Some((0, 50)));
+        b.write_at(0, &[1; 10]);
+        assert_eq!(b.gap_from(5), Some((10, 50)));
+        assert_eq!(b.prefix(), 10);
+    }
+
+    #[test]
+    fn reads_sidx_index() {
+        // ftyp(16) + moov(24) + sidx with 2 parts
+        let mut f = Vec::new();
+        f.extend_from_slice(&16u32.to_be_bytes());
+        f.extend_from_slice(b"ftypdash");
+        f.extend_from_slice(&[0; 4]);
+        f.extend_from_slice(&24u32.to_be_bytes());
+        f.extend_from_slice(b"moov");
+        f.extend_from_slice(&[0; 16]);
+        let mut sidx = Vec::new();
+        sidx.extend_from_slice(&[0, 0, 0, 0]); // v0
+        sidx.extend_from_slice(&1u32.to_be_bytes());
+        sidx.extend_from_slice(&1000u32.to_be_bytes()); // timescale
+        sidx.extend_from_slice(&0u32.to_be_bytes()); // earliest
+        sidx.extend_from_slice(&0u32.to_be_bytes()); // first offset
+        sidx.extend_from_slice(&[0, 0]);
+        sidx.extend_from_slice(&2u16.to_be_bytes());
+        for (size, dur) in [(5000u32, 10_000u32), (6000, 10_000)] {
+            sidx.extend_from_slice(&size.to_be_bytes());
+            sidx.extend_from_slice(&dur.to_be_bytes());
+            sidx.extend_from_slice(&[0x90, 0, 0, 0]);
+        }
+        f.extend_from_slice(&((sidx.len() + 8) as u32).to_be_bytes());
+        f.extend_from_slice(b"sidx");
+        f.extend_from_slice(&sidx);
+        let end = f.len() as u64;
+        let idx = Index::parse(&f).unwrap();
+        assert_eq!(idx.init_end, 40);
+        assert_eq!(idx.parts, vec![(end, 0.0), (end + 5000, 10.0)]);
+        assert_eq!(idx.part_for(12.0), (end + 5000, 10.0));
+        assert_eq!(idx.part_for(3.0), (end, 0.0));
+    }
+
+    #[test]
     fn cancel_ends_reader() {
         let s = test_stream();
         let mut r = s.reader();
@@ -507,6 +902,29 @@ mod tests {
         let mut b = [0u8; 10];
         assert_eq!(r.read(&mut b).unwrap(), 0);
     }
+}
+
+/// A stream holding `bytes` with only its header and the second half
+/// downloaded (for tests).
+#[cfg(test)]
+pub fn test_sparse(bytes: &[u8]) -> Arc<Stream> {
+    let s = new_stream("t");
+    s.set_size(bytes.len() as u64);
+    {
+        let mut d = s.data.lock().unwrap();
+        d.write_at(0, &bytes[..4096]);
+        let half = bytes.len() / 2;
+        d.write_at(half as u64, &bytes[half..]);
+    }
+    // the gap in the middle arrives later
+    let (s2, b) = (s.clone(), bytes.to_vec());
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        s2.data.lock().unwrap().write_at(4096, &b[4096..]);
+        s2.grew.notify_all();
+        s2.finish(None);
+    });
+    s
 }
 
 /// Get a whole song into memory without yt-dlp (downloads on Android).

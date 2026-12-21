@@ -9,5 +9,8 @@
         <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_logo</item>
         <item name="android:windowSplashScreenIconBackgroundColor">@color/bg</item>
     </style>
-    <style name="Tunebox.Launch" parent="Tunebox" />
+    <style name="Tunebox.Launch" parent="Tunebox">
+        <!-- same picture as the splash, so nothing flashes between them -->
+        <item name="android:windowBackground">@drawable/launch_bg</item>
+    </style>
 </resources>

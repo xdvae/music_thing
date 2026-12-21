@@ -35,7 +35,7 @@ use resolve::Resolver;
 use settings::Settings;
 use stream::Stream;
 use fx::{Fx, FxCtl, FxGlobal};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use track::{Album, Track};
 
 /// One-time setup shared by every platform.
@@ -206,6 +206,9 @@ enum SeekCmd {
     Seek { req: u64, deck: usize, to: Duration },
     /// The whole song is in memory now: reopen it as seekable, then seek.
     Rebuild { req: u64, deck: usize, to: Duration, stream: Arc<Stream>, paused: bool, ctl: Arc<FxCtl> },
+    /// Still downloading: start a new decoder at the part of the song that
+    /// holds `to` (that part is downloaded first).
+    Partial { req: u64, deck: usize, to: Duration, stream: Arc<Stream>, paused: bool, ctl: Arc<FxCtl> },
 }
 
 /// Two players on one output, so one song can fade out while the next
@@ -287,6 +290,9 @@ pub struct App {
     /// True while something plays, so a background ticker keeps the app
     /// logic running even when the window is minimized.
     playing_flag: Arc<AtomicBool>,
+    /// Where each deck's current source starts in the song (ms), for sources
+    /// that begin part-way through.
+    pos_base: Arc<[AtomicU64; 2]>,
     pub viz: Vec<f32>,
     pub seek_drag: Option<f32>,
     pub scrub: Option<Scrub>,
@@ -320,6 +326,14 @@ pub struct App {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self::with_ctx(&cc.egui_ctx)
+    }
+
+    fn with_ctx(egui_ctx: &egui::Context) -> Self {
+        struct Cc<'a> {
+            egui_ctx: &'a egui::Context,
+        }
+        let cc = Cc { egui_ctx };
         let settings = Settings::load();
         theme::install_fonts(&cc.egui_ctx);
         theme::style(&cc.egui_ctx);
@@ -401,6 +415,7 @@ impl App {
             xfade_call: false,
             shuffle_pick: std::cell::Cell::new(None),
             playing_flag: Arc::default(),
+            pos_base: Arc::new([AtomicU64::new(0), AtomicU64::new(0)]),
             viz: vec![0.0; 26],
             seek_drag: None,
             scrub: None,
@@ -817,6 +832,7 @@ impl App {
         let fxg = self.fx.clone();
         let (stx, srx) = channel::<SeekCmd>();
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let base = self.pos_base.clone();
         // Seeking waits for the audio thread to confirm, which can take a
         // while (or forever, at the very end of a song). Doing it here keeps
         // the window responsive no matter what.
@@ -828,6 +844,7 @@ impl App {
                 }
                 match cmd {
                     SeekCmd::Seek { req, deck, to } => {
+                        base[deck].store(0, Ordering::Relaxed);
                         let _ = decks[deck].try_seek(to);
                         let _ = tx.send(Msg::Seeked { req, rebuilt: false });
                     }
@@ -835,6 +852,7 @@ impl App {
                         if let Ok(src) = open_complete(&stream) {
                             let p = &decks[deck];
                             p.clear();
+                            base[deck].store(0, Ordering::Relaxed);
                             p.append(Fx::new(src, fxg.clone(), ctl, stream.loudness()));
                             if !paused {
                                 p.play();
@@ -842,6 +860,21 @@ impl App {
                             let _ = p.try_seek(to);
                         }
                         let _ = tx.send(Msg::Seeked { req, rebuilt: true });
+                    }
+                    SeekCmd::Partial { req, deck, to, stream, paused, ctl } => {
+                        match open_at(&stream, to) {
+                            Ok(src) => {
+                                let p = &decks[deck];
+                                p.clear();
+                                base[deck].store(to.as_millis() as u64, Ordering::Relaxed);
+                                p.append(Fx::new(src, fxg.clone(), ctl, stream.loudness()));
+                                if !paused {
+                                    p.play();
+                                }
+                            }
+                            Err(e) => diag::log(&format!("seek while loading failed: {e}")),
+                        }
+                        let _ = tx.send(Msg::Seeked { req, rebuilt: false });
                     }
                 }
                 ctx.request_repaint();
@@ -1004,6 +1037,7 @@ impl App {
         self.deck_ctl[self.deck] = Some(ctl);
         let Some(p) = self.player().cloned() else { return };
         p.clear();
+        self.pos_base[self.deck].store(0, Ordering::Relaxed);
         p.append(wrapped);
         self.seekable = seekable;
         self.state = State::Playing;
@@ -1045,7 +1079,9 @@ impl App {
             Some(p) if self.state == State::Playing => {
                 // add back any silence that was skipped, so the clock (and
                 // synced lyrics) stay right
-                p.get_pos() + self.deck_ctl[self.deck].as_ref().map(|c| c.skipped()).unwrap_or_default()
+                Duration::from_millis(self.pos_base[self.deck].load(Ordering::Relaxed))
+                    + p.get_pos()
+                    + self.deck_ctl[self.deck].as_ref().map(|c| c.skipped()).unwrap_or_default()
             }
             _ => Duration::ZERO,
         }
@@ -1113,6 +1149,12 @@ impl App {
                     let ctl = FxCtl::new(1.0);
                     self.deck_ctl[deck] = Some(ctl.clone());
                     let _ = tx.send(SeekCmd::Rebuild { req, deck, to, stream: s, paused: self.is_paused(), ctl });
+                }
+                // still downloading: start again from the right part of the song
+                Some(s) if s.is_sparse() && s.index().is_some() => {
+                    let ctl = FxCtl::new(1.0);
+                    self.deck_ctl[deck] = Some(ctl.clone());
+                    let _ = tx.send(SeekCmd::Partial { req, deck, to, stream: s, paused: self.is_paused(), ctl });
                 }
                 _ => {
                     self.set_status("still loading — you can seek in a moment");
@@ -1675,6 +1717,16 @@ impl App {
                             self.pending_seek = Some((at, Instant::now()));
                         }
                     }
+                } else if let Some(s) = self.current.clone().filter(|s| s.is_sparse() && s.index().is_some()) {
+                    // jump there now; that part downloads first
+                    self.resuming = None;
+                    if let Some(tx) = &self.seeker {
+                        self.seek_req += 1;
+                        let ctl = FxCtl::new(1.0);
+                        self.deck_ctl[self.deck] = Some(ctl.clone());
+                        let _ = tx.send(SeekCmd::Partial { req: self.seek_req, deck: self.deck, to: at, stream: s, paused: false, ctl });
+                        self.pending_seek = Some((at, Instant::now()));
+                    }
                 } else if since.elapsed() > Duration::from_secs(15) {
                     // Taking too long: just play from the start.
                     self.resuming = None;
@@ -1983,6 +2035,22 @@ fn open_streaming(s: &Arc<Stream>) -> Result<BoxSource, String> {
     open_complete(s)
 }
 
+/// Start a song part-way through while it's still downloading: the header,
+/// then the part of the song that holds `to`, skipping ahead within it.
+fn open_at(s: &Arc<Stream>, to: Duration) -> Result<BoxSource, String> {
+    let idx = s.index().ok_or("no index")?;
+    let (off, start) = idx.part_for(to.as_secs_f64());
+    let d = Decoder::builder()
+        .with_data(stream::PartReader::new(s, &idx, off))
+        .with_seekable(false)
+        .with_hint("m4a")
+        .with_gapless(true)
+        .build()
+        .map_err(|e| format!("couldn't decode audio: {e}"))?;
+    let skip = to.saturating_sub(Duration::from_secs_f64(start.max(0.0)));
+    Ok(Box::new(d.skip_duration(skip)))
+}
+
 /// Open a fully-arrived song as a normal, seekable source.
 fn open_complete(s: &Arc<Stream>) -> Result<BoxSource, String> {
     let len = s.len() as u64;
@@ -1997,4 +2065,20 @@ fn open_complete(s: &Arc<Stream>) -> Result<BoxSource, String> {
         .build()
         .map_err(|e| format!("couldn't decode audio: {e}"))?;
     Ok(Box::new(d))
+}
+
+#[cfg(test)]
+mod seek_tests {
+    use super::*;
+
+    #[test]
+    fn starts_mid_song_while_downloading() {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/frag-60s.m4a")).unwrap();
+        let s = stream::test_sparse(&bytes);
+        let src = open_at(&s, Duration::from_secs(42)).expect("opens");
+        let rate = src.sample_rate().get() as f64 * src.channels().get() as f64;
+        let n = src.count() as f64 / rate;
+        // 60 s song from 42 s on: about 18 s left
+        assert!((n - 18.0).abs() < 0.6, "{n}");
+    }
 }

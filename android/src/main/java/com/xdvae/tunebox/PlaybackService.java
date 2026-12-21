@@ -220,7 +220,7 @@ public class PlaybackService extends Service {
         MainActivity.alive = false;
         stopForeground(true);
         stopSelf();
-        android.os.Process.killProcess(android.os.Process.myPid());
+        MainActivity.closeApp(this);
     }
 
     @Override

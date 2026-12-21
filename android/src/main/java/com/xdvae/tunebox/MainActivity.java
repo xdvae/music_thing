@@ -37,6 +37,8 @@ public class MainActivity extends NativeActivity {
     static native String nativeTakeRequests();
     /** What's playing, for the notification (see PlaybackService). */
     static native String nativeState();
+    /** Save settings, library and the song position right now. */
+    static native void nativeSave();
 
     private static final int PICK_FILE = 7;
 
@@ -102,17 +104,36 @@ public class MainActivity extends NativeActivity {
     }
 
     @Override
+    protected void onStop() {
+        super.onStop();
+        // going to the background: keep where the song was, in case Android
+        // or the user closes the app from here
+        try {
+            nativeSave();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
     protected void onDestroy() {
         handler.removeCallbacks(poll);
-        boolean finishing = isFinishing() && alive;
         alive = false;
-        if (finishing) {
-            PlaybackService.stop(this);
-        }
+        // The Rust side can't start again in this process, and Android's
+        // native glue would wait forever for it to stop. So once this
+        // window goes, the whole app goes: save, stop the music, end the
+        // process — before the native side is asked to shut down.
+        closeApp(this);
         super.onDestroy();
-        if (finishing) {
-            android.os.Process.killProcess(android.os.Process.myPid());
+    }
+
+    /** Save, stop playback and end the process (closed from recents, etc). */
+    static void closeApp(android.content.Context c) {
+        try {
+            if (started) nativeSave();
+        } catch (Throwable ignored) {
         }
+        PlaybackService.stop(c);
+        android.os.Process.killProcess(android.os.Process.myPid());
     }
 
     private void handle(String line) {
