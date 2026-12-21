@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.4.3
+
+**Android**
+- Fixed: closing Lyrics, Up next or More like this froze the app ("isn't responding"). On a touchscreen a tap could hand the animation an invalid number; finger speeds are now always checked, and a bug in one frame can no longer stop the app (it's written to the playback log instead).
+- Those full-screen views now close only with the collapse button (or back) — no drag handle.
+- Opening is much quicker: the opening animation takes under half a second, and the splash picture stays up until the app has drawn its first frame, so there's no black flash.
+
 ## v1.4.2
 
 **Android**

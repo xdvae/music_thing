@@ -103,8 +103,8 @@ fn kicker_id() -> Id {
     Id::unique("m-kicker")
 }
 
-const INTRO_HOLD: f32 = 0.55;
-const INTRO_FLY: f32 = 0.9;
+const INTRO_HOLD: f32 = 0.12;
+const INTRO_FLY: f32 = 0.42;
 
 thread_local! {
     /// Seconds into the opening animation, counted in frames actually drawn
@@ -288,7 +288,7 @@ fn intro_overlay(app: &App, ui: &Ui, full: Rect) {
     let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::unique("m-intro")));
     let fly = ease_back(u);
     // the splash colour fades away as the logo leaves
-    let bg_a = (1.0 - ((u - 0.1) / 0.6).clamp(0.0, 1.0)).powf(1.4);
+    let bg_a = (1.0 - ((u - 0.05) / 0.55).clamp(0.0, 1.0)).powf(1.4);
     p.rect_filled(full, CornerRadius::ZERO, th::BG.gamma_multiply(bg_a));
     let start = Rect::from_center_size(full.center(), vec2(160.0, 160.0));
     let end: Rect = ctx
@@ -303,7 +303,7 @@ fn intro_overlay(app: &App, ui: &Ui, full: Rect) {
         // fades as the logo flies off
         let t = INTRO_T.with(|c| c.get()).unwrap_or(0.0);
         let on = {
-            let x = (t / (INTRO_HOLD * 0.9)).clamp(0.0, 1.0);
+            let x = (t / 0.16).clamp(0.0, 1.0);
             x * x * (3.0 - 2.0 * x)
         };
         let glow_a = on * (1.0 - u).clamp(0.0, 1.0).powf(1.5);
@@ -701,7 +701,7 @@ fn home_skeleton(ui: &Ui, rect: Rect, alpha: f32) {
 
 fn page(app: &mut App, ui: &mut Ui, rect: Rect) {
     if let Some(u) = intro(app) {
-        home_skeleton(ui, rect, 1.0 - ((u - 0.45) / 0.45).clamp(0.0, 1.0));
+        home_skeleton(ui, rect, 1.0 - ((u - 0.3) / 0.4).clamp(0.0, 1.0));
     }
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
     child.set_clip_rect(rect);
@@ -751,7 +751,7 @@ fn page_fade(app: &App, ui: &mut Ui, key: &str) {
     };
     let mut k = if since < 0.0 || !motion::motion_on() { 1.0 } else { ((now - since) as f32 / 0.26).clamp(0.0, 1.0) };
     if let Some(u) = intro(app) {
-        k = k.min(((u - 0.45) / 0.5).clamp(0.0, 1.0));
+        k = k.min(((u - 0.3) / 0.5).clamp(0.0, 1.0));
     }
     if k < 1.0 {
         let e = ease(k);
@@ -1374,7 +1374,7 @@ fn release_np(app: &mut App, ctx: &egui::Context, screen_h: f32, was_open: bool)
     let px: f32 = ctx.data(|d| d.get_temp::<Option<f32>>(np_drag_id()).flatten()).unwrap_or(if was_open { 0.0 } else { screen_h });
     ctx.data_mut(|d| d.insert_temp::<Option<f32>>(np_drag_id(), None));
     let x = px / screen_h;
-    let v = ctx.input(|i| i.pointer.velocity().y) / screen_h;
+    let v = motion::finger_speed(ctx).y / screen_h;
     let open = if v.abs() > 0.8 { v < 0.0 } else if was_open { x < 0.22 } else { x < 0.78 };
     if open != app.now_view {
         buzz(app, "tick");
@@ -1719,7 +1719,7 @@ fn now_playing_m(app: &mut App, ui: &mut Ui, r: Rect, top: f32, bottom: f32, h: 
             1 => release_np(app, &ctx, screen_h, true),
             2 => {
                 let off = spring(&ctx, hdrag_id, 0.0, 0.3, 0.8);
-                let v = ctx.input(|i| i.pointer.velocity().x);
+                let v = motion::finger_speed(&ctx).x;
                 if off < -90.0 || v < -700.0 {
                     buzz(app, "tick");
                     app.next();
@@ -1732,7 +1732,7 @@ fn now_playing_m(app: &mut App, ui: &mut Ui, r: Rect, top: f32, bottom: f32, h: 
                     spring_set(&ctx, hdrag_id, off, v);
                 }
             }
-            3 => sv = -ctx.input(|i| i.pointer.velocity().y).clamp(-6000.0, 6000.0),
+            3 => sv = -motion::finger_speed(&ctx).y.clamp(-6000.0, 6000.0),
             _ => {}
         }
     }
@@ -1918,16 +1918,8 @@ fn now_playing_m(app: &mut App, ui: &mut Ui, r: Rect, top: f32, bottom: f32, h: 
 
     // the full-screen panel (expanded lyrics, queue, related)
     let open: bool = ctx.data(|d| d.get_temp(panel_id()).unwrap_or(false));
-    let pdrag: Option<f32> = ctx.data(|d| d.get_temp::<Option<f32>>(Id::unique("m-panel-drag")).flatten());
     let pid = Id::unique("m-np-panel-spring");
-    let k = match pdrag {
-        Some(px) => {
-            let k = (1.0 - px / full.height()).clamp(0.0, 1.0);
-            spring_set(&ctx, pid, k, 0.0);
-            k
-        }
-        None => spring(&ctx, pid, if open { 1.0 } else { 0.0 }, 0.42, 0.86),
-    };
+    let k = spring(&ctx, pid, if open { 1.0 } else { 0.0 }, 0.32, 0.9);
     if k > 0.001 {
         // the card grows to fill the screen (and shrinks back into it)
         let from: Rect = ctx.data(|d| d.get_temp(panel_from_id())).unwrap_or_else(|| Rect::from_min_size(pos2(full.left() + 24.0, full.bottom()), vec2(full.width() - 48.0, 120.0)));
@@ -1973,27 +1965,8 @@ fn np_panel(app: &mut App, ui: &mut Ui, r: Rect, k: f32, top: f32, bottom: f32, 
     let a = ((k - 0.4) / 0.5).clamp(0.0, 1.0);
     let ink = if lyrics { Color32::WHITE } else { lk().text };
 
-    // header: title, the song, and a collapse button; drag it down to close
+    // header: title, the song, and a collapse button
     let hy = r.top() + top * k.min(1.0) + 10.0;
-    let head = Rect::from_min_max(pos2(r.left(), r.top()), pos2(r.right(), hy + 56.0));
-    let drag_id = Id::unique("m-panel-drag");
-    let hresp = ui.interact(head, ui.scope_id().with("m-panel-head"), Sense::drag());
-    if hresp.dragged() {
-        let cur: f32 = ctx.data(|d| d.get_temp::<Option<f32>>(drag_id).flatten()).unwrap_or(0.0);
-        ctx.data_mut(|d| d.insert_temp(drag_id, Some((cur + hresp.drag_delta().y).max(0.0))));
-    }
-    if hresp.drag_stopped() {
-        let px: f32 = ctx.data(|d| d.get_temp::<Option<f32>>(drag_id).flatten()).unwrap_or(0.0);
-        ctx.data_mut(|d| d.insert_temp::<Option<f32>>(drag_id, None));
-        let v = ctx.input(|i| i.pointer.velocity().y);
-        let hgt = r.height().max(1.0);
-        let close = if v.abs() > 500.0 { v > 0.0 } else { px > hgt * 0.2 };
-        spring_set(&ctx, Id::unique("m-np-panel-spring"), 1.0 - px / hgt, -v / hgt);
-        if close {
-            buzz(app, "tick");
-            ctx.data_mut(|d| d.insert_temp(panel_id(), false));
-        }
-    }
     let pa = p.clone();
     let title_s = match app.np_tab {
         NpTab::Lyrics => "Lyrics",
@@ -2001,7 +1974,6 @@ fn np_panel(app: &mut App, ui: &mut Ui, r: Rect, k: f32, top: f32, bottom: f32, 
         NpTab::Similar => "More like this",
     };
     let fade = |c: Color32| c.gamma_multiply(a);
-    pa.rect_filled(Rect::from_center_size(pos2(r.center().x, hy), vec2(36.0, 4.0)), CornerRadius::same(2), fade(ink.gamma_multiply(0.35)));
     text(&pa, pos2(r.left() + 22.0, hy + 14.0), Align2::LEFT_TOP, title_s, f(20.0, Fam::Display), fade(ink), -0.4, None);
     text(&pa, pos2(r.left() + 22.0, hy + 40.0), Align2::LEFT_TOP, &format!("{} · {}", t.title, t.artist), f(12.5, Fam::Body), fade(ink.gamma_multiply(0.7)), 0.0, Some(r.width() - 100.0));
     let cb = Rect::from_center_size(pos2(r.right() - 36.0, hy + 32.0), vec2(44.0, 44.0));
@@ -2009,7 +1981,7 @@ fn np_panel(app: &mut App, ui: &mut Ui, r: Rect, k: f32, top: f32, bottom: f32, 
     let press = motion::press(ui, &cresp);
     pa.circle_filled(cb.center(), 20.0 * (1.0 - 0.08 * press), fade(Color32::from_black_alpha(70)));
     chevron(&pa, cb.center() + vec2(0.0, 1.0), 12.0, "down", fade(ink));
-    if cresp.clicked() && a > 0.5 {
+    if cresp.clicked() && a > 0.3 {
         buzz(app, "tap");
         ctx.data_mut(|d| d.insert_temp(panel_id(), false));
     }

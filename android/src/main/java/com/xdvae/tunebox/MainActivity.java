@@ -102,6 +102,7 @@ public class MainActivity extends NativeActivity {
             requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, 1);
         }
         PlaybackService.start(this);
+        showCover();
         handler.post(poll);
         startHaptics();
     }
@@ -120,6 +121,7 @@ public class MainActivity extends NativeActivity {
     @Override
     protected void onDestroy() {
         handler.removeCallbacks(poll);
+        hideCover();
         alive = false;
         // The Rust side can't start again in this process, and Android's
         // native glue would wait forever for it to stop. So once this
@@ -137,6 +139,58 @@ public class MainActivity extends NativeActivity {
         }
         PlaybackService.stop(c);
         android.os.Process.killProcess(android.os.Process.myPid());
+    }
+
+    /**
+     * The splash picture in a window of its own, over the app's drawing
+     * surface, until the app has drawn its first frame (the same picture).
+     * Without it the surface shows black for a moment while it starts.
+     */
+    private android.app.Dialog cover;
+
+    private void showCover() {
+        try {
+            android.app.Dialog d = new android.app.Dialog(this, android.R.style.Theme_Material_NoActionBar_Fullscreen);
+            android.widget.FrameLayout root = new android.widget.FrameLayout(this);
+            root.setBackgroundColor(0xFF141414);
+            android.widget.ImageView logo = new android.widget.ImageView(this);
+            logo.setImageResource(R.drawable.splash_logo);
+            int px = (int) (240 * getResources().getDisplayMetrics().density);
+            root.addView(logo, new android.widget.FrameLayout.LayoutParams(px, px, android.view.Gravity.CENTER));
+            d.setContentView(root);
+            android.view.Window w = d.getWindow();
+            if (w != null) {
+                w.setLayout(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT);
+                w.setWindowAnimations(0);
+                w.setDimAmount(0f);
+                w.addFlags(android.view.WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                        | android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+                w.setStatusBarColor(Color.TRANSPARENT);
+                w.setNavigationBarColor(Color.TRANSPARENT);
+                if (Build.VERSION.SDK_INT >= 28) {
+                    android.view.WindowManager.LayoutParams lp = w.getAttributes();
+                    lp.layoutInDisplayCutoutMode = android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                    w.setAttributes(lp);
+                }
+                if (Build.VERSION.SDK_INT >= 30) w.setDecorFitsSystemWindows(false);
+            }
+            d.setCancelable(false);
+            d.show();
+            cover = d;
+            // never leave it up if something goes wrong
+            handler.postDelayed(this::hideCover, 5000);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void hideCover() {
+        if (cover != null) {
+            try {
+                cover.dismiss();
+            } catch (Throwable ignored) {
+            }
+            cover = null;
+        }
     }
 
     /** Plays the app's vibrations as soon as they're asked for. */
@@ -202,6 +256,9 @@ public class MainActivity extends NativeActivity {
                 break;
             case "install":
                 install(arg);
+                break;
+            case "ready":
+                hideCover();
                 break;
             case "haptic":
                 int kind = "strong".equals(arg) ? HapticFeedbackConstants.CONTEXT_CLICK

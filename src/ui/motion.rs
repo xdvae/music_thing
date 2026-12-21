@@ -237,6 +237,11 @@ pub fn spring(ctx: &egui::Context, id: Id, target: f32, response: f32, damping: 
         s = SpringState { x: target, v: 0.0, target, init: true };
     }
     s.target = target;
+    if !s.x.is_finite() || !s.v.is_finite() {
+        // never let a bad number stick: jump to where it's going
+        s.x = target;
+        s.v = 0.0;
+    }
     let (response, damping) = if motion_on() { (response, damping) } else { (response.min(0.16), 1.0) };
     let w = TAU / response.max(0.01);
     let k = w * w;
@@ -260,8 +265,18 @@ pub fn spring(ctx: &egui::Context, id: Id, target: f32, response: f32, damping: 
     s.x
 }
 
+/// The finger's speed (points/s), always a real number. A tap with no
+/// movement on a touchscreen can report an undefined speed.
+pub fn finger_speed(ctx: &egui::Context) -> egui::Vec2 {
+    let v = ctx.input(|i| i.pointer.velocity());
+    let ok = |x: f32| if x.is_finite() { x.clamp(-8000.0, 8000.0) } else { 0.0 };
+    egui::vec2(ok(v.x), ok(v.y))
+}
+
 /// Put a spring somewhere (a finger is holding it), with a speed.
 pub fn spring_set(ctx: &egui::Context, id: Id, x: f32, v: f32) {
+    let x = if x.is_finite() { x } else { 0.0 };
+    let v = if v.is_finite() { v } else { 0.0 };
     let mut s: SpringState = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
     s.x = x;
     s.v = v;

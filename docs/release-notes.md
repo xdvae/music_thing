@@ -8,6 +8,11 @@
 
 No installer is needed: everything it needs is in the folder. On Windows, if you see *"Windows protected your PC"*, click **More info → Run anyway** (the app isn't code-signed).
 
+## What's new in v1.4.3
+
+- **Fixed the freeze** when closing Lyrics, Up next or More like this
+- **Faster start-up** with no black flash
+
 ## What's new in v1.4.2
 
 - **Fixed the freeze** ("isn't responding") when changing or seeking songs

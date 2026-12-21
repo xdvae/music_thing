@@ -275,13 +275,21 @@ impl eframe::App for Shell {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let mut g = self.app.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(a) = g.as_mut() {
-            eframe::App::logic(&mut a.0, ctx, frame);
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| eframe::App::logic(&mut a.0, ctx, frame)));
+            if let Err(e) = r {
+                let msg = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+                crate::diag::log(&format!("error (recovered): {msg}"));
+            }
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         *self.last_frame.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
         self.frames += 1;
+        if self.frames == 2 {
+            // our splash frame is on screen: Java can take its cover away
+            request("ready".into());
+        }
         let ready = self.app.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         if !ready {
             self.draw_splash(ui);
@@ -296,7 +304,13 @@ impl eframe::App for Shell {
         }
         let mut g = self.app.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(a) = g.as_mut() {
-            eframe::App::ui(&mut a.0, ui, frame);
+            // A bug in one frame must never stop the app: on Android that
+            // freezes it ("isn't responding"). Log it and carry on.
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| eframe::App::ui(&mut a.0, ui, frame)));
+            if let Err(e) = r {
+                let msg = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+                crate::diag::log(&format!("UI error (recovered): {msg}"));
+            }
         }
     }
 
