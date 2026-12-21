@@ -1232,15 +1232,22 @@ impl App {
             self.start_import(spotify::Source::Text { name, text });
         }
         for cmd in android::take_commands() {
+            let playing = self.state == State::Playing && !self.is_paused();
             match cmd {
                 android::Cmd::PlayPause => self.toggle_pause(),
                 android::Cmd::Next => self.next(),
                 android::Cmd::Prev => self.prev(),
+                android::Cmd::Seek(d) => self.seek(d),
+                android::Cmd::Play if !playing => self.toggle_pause(),
+                android::Cmd::Pause if playing => self.toggle_pause(),
+                _ => {}
             }
         }
         let playing = self.state != State::Idle && !self.is_paused();
-        let (title, artist) = self.now.as_ref().map(|t| (t.title.clone(), t.artist.clone())).unwrap_or_default();
-        android::set_now_playing(&title, &artist, playing);
+        match &self.now {
+            Some(t) => android::set_now_playing(&t.id, &t.title, &t.artist, playing, self.position(), self.duration, &t.cover_url()),
+            None => android::set_now_playing("", "", "", false, Duration::ZERO, None, ""),
+        }
     }
 
     /// Save everything (Android can stop the app without warning).

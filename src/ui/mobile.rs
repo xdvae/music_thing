@@ -103,6 +103,10 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         }
     }
     keyboard(app, ui);
+    // the lyrics / up next panel belongs to one visit of the player
+    if !app.now_view && panel_open {
+        ctx.data_mut(|d| d.insert_temp(panel_id(), false));
+    }
 
     let full = ui.max_rect();
     let (top, bottom, kb) = insets(&ctx);

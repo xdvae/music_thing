@@ -8,21 +8,32 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use jni::objects::{JClass, JObject, JValue};
-use jni::sys::jint;
-use jni::{JNIEnv, JavaVM};
+use jni::JNIEnv;
+use jni::objects::{JClass, JString};
+use jni::sys::{jint, jlong, jstring};
 use winit::platform::android::activity::AndroidApp;
 
 use crate::App;
 
 static EGUI_CTX: OnceLock<egui::Context> = OnceLock::new();
 
-/// Buttons pressed in the notification (or on headphones).
+fn wake() {
+    if let Some(ctx) = EGUI_CTX.get() {
+        ctx.request_repaint();
+    }
+}
+
+// ---------- Java → Rust ----------
+
+/// Buttons pressed in the notification, on the lock screen or on headphones.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cmd {
     PlayPause,
     Next,
     Prev,
+    Seek(Duration),
+    Play,
+    Pause,
 }
 
 static COMMANDS: Mutex<Vec<Cmd>> = Mutex::new(Vec::new());
@@ -31,24 +42,22 @@ pub fn take_commands() -> Vec<Cmd> {
     std::mem::take(&mut *COMMANDS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// Called by Java (`MainActivity.nativeCommand`) when a notification button
-/// is pressed.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_xdvae_tunebox_MainActivity_nativeCommand(_env: JNIEnv, _class: JClass, cmd: jint) {
+pub extern "system" fn Java_com_xdvae_tunebox_MainActivity_nativeCommand(_env: JNIEnv, _class: JClass, cmd: jint, arg: jlong) {
     let c = match cmd {
         0 => Cmd::PlayPause,
         1 => Cmd::Next,
         2 => Cmd::Prev,
+        3 => Cmd::Seek(Duration::from_millis(arg.max(0) as u64)),
+        4 => Cmd::Play,
+        5 => Cmd::Pause,
         _ => return,
     };
     COMMANDS.lock().unwrap_or_else(|e| e.into_inner()).push(c);
-    // wake the app up if it's on screen (the background pump handles the rest)
-    if let Some(ctx) = EGUI_CTX.get() {
-        ctx.request_repaint();
-    }
+    wake();
 }
 
-/// Status bar, navigation bar and keyboard sizes in pixels (from Java).
+/// Status bar, navigation bar and keyboard sizes in pixels.
 static INSET_TOP: AtomicI32 = AtomicI32::new(0);
 static INSET_BOTTOM: AtomicI32 = AtomicI32::new(0);
 static INSET_KEYBOARD: AtomicI32 = AtomicI32::new(0);
@@ -58,9 +67,7 @@ pub extern "system" fn Java_com_xdvae_tunebox_MainActivity_nativeInsets(_env: JN
     INSET_TOP.store(top, Ordering::Relaxed);
     INSET_BOTTOM.store(bottom, Ordering::Relaxed);
     INSET_KEYBOARD.store(keyboard, Ordering::Relaxed);
-    if let Some(ctx) = EGUI_CTX.get() {
-        ctx.request_repaint();
-    }
+    wake();
 }
 
 /// (top, bottom, keyboard) insets in pixels.
@@ -72,85 +79,86 @@ pub fn insets_px() -> (f32, f32, f32) {
     )
 }
 
-/// Run `f` with a JNI env and the activity object.
-fn with_activity(f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<()>) {
-    let ctx = ndk_context::android_context();
-    let Ok(vm) = (unsafe { JavaVM::from_raw(ctx.vm().cast()) }) else { return };
-    let Ok(mut guard) = vm.attach_current_thread() else { return };
-    let env: &mut JNIEnv = &mut guard;
-    let activity = unsafe { JObject::from_raw(ctx.context().cast()) };
-    if f(env, &activity).is_err() {
-        // a Java exception must be cleared before the env is used again
-        let _ = env.exception_clear();
-    }
-}
-
-/// Open a web page in the phone's browser.
-pub fn open_url(url: &str) {
-    with_activity(|env, act| {
-        let s = env.new_string(url)?;
-        env.call_method(act, "openUrl", "(Ljava/lang/String;)V", &[JValue::Object(&*s)])?;
-        Ok(())
-    });
-}
-
-/// Show what's playing in the notification (only calls Java on a change).
-pub fn set_now_playing(title: &str, artist: &str, playing: bool) {
-    static LAST: Mutex<Option<(String, String, bool)>> = Mutex::new(None);
-    let key = (title.to_string(), artist.to_string(), playing);
-    {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.as_ref() == Some(&key) {
-            return;
-        }
-        *last = Some(key);
-    }
-    with_activity(|env, act| {
-        let t = env.new_string(title)?;
-        let a = env.new_string(artist)?;
-        env.call_method(
-            act,
-            "setNowPlaying",
-            "(Ljava/lang/String;Ljava/lang/String;Z)V",
-            &[JValue::Object(&*t), JValue::Object(&*a), JValue::Bool(playing as u8)],
-        )?;
-        Ok(())
-    });
-}
-
 /// A file the user picked for importing: (name, contents).
 static PICKED: Mutex<Option<(String, String)>> = Mutex::new(None);
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_xdvae_tunebox_MainActivity_nativePickedFile(mut env: JNIEnv, _class: JClass, name: jni::objects::JString, text: jni::objects::JString) {
+pub extern "system" fn Java_com_xdvae_tunebox_MainActivity_nativePickedFile(mut env: JNIEnv, _class: JClass, name: JString, text: JString) {
     let name: String = env.get_string(&name).map(|s| s.into()).unwrap_or_default();
     let text: String = env.get_string(&text).map(|s| s.into()).unwrap_or_default();
     *PICKED.lock().unwrap_or_else(|e| e.into_inner()) = Some((name, text));
-    if let Some(ctx) = EGUI_CTX.get() {
-        ctx.request_repaint();
-    }
+    wake();
 }
 
-/// The file the user picked, once.
 pub fn take_picked_file() -> Option<(String, String)> {
     PICKED.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
+// ---------- Rust → Java (Java asks for these a few times a second) ----------
+
+static REQUESTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static STATE: Mutex<String> = Mutex::new(String::new());
+
+fn request(s: String) {
+    REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).push(s);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xdvae_tunebox_MainActivity_nativeTakeRequests<'a>(mut env: JNIEnv<'a>, _class: JClass<'a>) -> jstring {
+    let lines = std::mem::take(&mut *REQUESTS.lock().unwrap_or_else(|e| e.into_inner())).join("\n");
+    env.new_string(lines).map(|s| jni::objects::JObject::from(s).into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xdvae_tunebox_MainActivity_nativeState<'a>(mut env: JNIEnv<'a>, _class: JClass<'a>) -> jstring {
+    let s = STATE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    env.new_string(s).map(|s| jni::objects::JObject::from(s).into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+/// Open a web page in the phone's browser.
+pub fn open_url(url: &str) {
+    request(format!("url\t{url}"));
+}
+
 /// Open the phone's file picker (for a Spotify export).
 pub fn pick_file() {
-    with_activity(|env, act| {
-        env.call_method(act, "pickImportFile", "()V", &[])?;
-        Ok(())
-    });
+    request("pick".into());
 }
 
 /// Back with nowhere to go back to: put the app in the background (music
 /// keeps playing), like other music apps.
 pub fn move_to_back() {
-    with_activity(|env, act| {
-        env.call_method(act, "moveTaskToBack", "(Z)Z", &[JValue::Bool(1)])?;
-        Ok(())
-    });
+    request("back".into());
+}
+
+/// Hand a downloaded update (a file in the app's cache folder) to Android's installer.
+pub fn install_apk(file_name: &str) {
+    request(format!("install\t{file_name}"));
+}
+
+/// A short vibration: "tap", "tick" or "strong".
+pub fn haptic(kind: &str) {
+    request(format!("haptic\t{kind}"));
+}
+
+/// What the notification should show (read by Java once a second).
+pub fn set_now_playing(id: &str, title: &str, artist: &str, playing: bool, pos: Duration, dur: Option<Duration>, cover_url: &str) {
+    let s = if id.is_empty() {
+        String::new()
+    } else {
+        let clean = |s: &str| s.replace('\u{1f}', " ");
+        format!(
+            "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+            clean(id),
+            clean(title),
+            clean(artist),
+            if playing { 1 } else { 0 },
+            pos.as_millis(),
+            dur.map(|d| d.as_millis()).unwrap_or(0),
+            clean(cover_url)
+        )
+    };
+    *STATE.lock().unwrap_or_else(|e| e.into_inner()) = s;
 }
 
 /// The app as eframe sees it on Android: the real `App` behind a lock, so a

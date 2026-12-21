@@ -9,48 +9,73 @@ import android.graphics.Insets;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.Process;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.view.HapticFeedbackConstants;
 import android.view.WindowInsets;
 
 /**
  * The app's window. The Rust side (libtunebox.so, started by NativeActivity)
- * draws everything; this class only gives it a few phone things it can't do
- * itself: open the browser, show the media notification, and receive the
- * notification's buttons.
+ * draws everything. This class gives it a few phone things: it reads small
+ * requests from Rust a few times a second (open a link, pick a file, install
+ * an update, a haptic tick, go to the background) and passes on the screen
+ * insets and picked files.
  */
 public class MainActivity extends NativeActivity {
     static {
-        // Load the library through Java too, so the native method below resolves.
         System.loadLibrary("tunebox");
     }
 
-    /** 0 = play/pause, 1 = next, 2 = previous. Implemented in src/android.rs. */
-    static native void nativeCommand(int cmd);
-
-    /** Status bar / navigation bar / keyboard sizes in pixels, for the layout. */
+    /** 0 play/pause, 1 next, 2 previous, 3 seek to `arg` ms, 4 play, 5 pause. */
+    static native void nativeCommand(int cmd, long arg);
+    /** Status bar / navigation bar / keyboard sizes in pixels. */
     static native void nativeInsets(int top, int bottom, int keyboard);
-
-    /** A Spotify export the user picked: its name and text. */
+    /** A file the user picked for importing: its name and text. */
     static native void nativePickedFile(String name, String text);
+    /** Requests from Rust, one per line ("url\t…", "pick", "back", "install\t…", "haptic\t…"). */
+    static native String nativeTakeRequests();
+    /** What's playing, for the notification (see PlaybackService). */
+    static native String nativeState();
 
     private static final int PICK_FILE = 7;
 
     /** The Rust side can start only once per process. */
-    private static boolean started = false;
+    static boolean started = false;
+    /** This window is open right now. */
+    static boolean alive = false;
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable poll = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                String reqs = nativeTakeRequests();
+                if (reqs != null && !reqs.isEmpty()) {
+                    for (String line : reqs.split("\n")) {
+                        handle(line);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            handler.postDelayed(this, 120);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         if (started) {
-            // The process outlived the app's window (the music service kept
-            // it alive). Start over in a fresh process instead of a blank screen.
+            // A leftover process from an earlier run: start fresh instead
+            // of showing a blank screen.
             RestartActivity.restart(this);
+            super.onCreate(savedInstanceState);
+            finish();
             return;
         }
         started = true;
+        alive = true;
         super.onCreate(savedInstanceState);
 
-        // Draw behind see-through system bars; the app keeps its content
-        // clear of them using the sizes passed to nativeInsets.
         getWindow().setStatusBarColor(Color.TRANSPARENT);
         getWindow().setNavigationBarColor(Color.TRANSPARENT);
         getWindow().getDecorView().setOnApplyWindowInsetsListener((v, insets) -> {
@@ -67,41 +92,80 @@ public class MainActivity extends NativeActivity {
             nativeInsets(top, bottom, keyboard);
             return v.onApplyWindowInsets(insets);
         });
+
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, 1);
         }
-        // Started while the app is on screen, so Android allows it; it keeps
-        // the music going when the screen is off or another app is open.
         PlaybackService.start(this);
+        handler.post(poll);
     }
 
     @Override
     protected void onDestroy() {
-        boolean finishing = isFinishing();
+        handler.removeCallbacks(poll);
+        boolean finishing = isFinishing() && alive;
+        alive = false;
         if (finishing) {
             PlaybackService.stop(this);
         }
         super.onDestroy();
         if (finishing) {
-            // The app was closed for good: end the process so the next
-            // launch starts clean.
-            Process.killProcess(Process.myPid());
+            android.os.Process.killProcess(android.os.Process.myPid());
         }
     }
 
-    /** Called from Rust: let the user choose a Spotify export file. */
-    public void pickImportFile() {
-        runOnUiThread(() -> {
-            try {
-                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-                i.addCategory(Intent.CATEGORY_OPENABLE);
-                i.setType("*/*");
-                i.putExtra(Intent.EXTRA_MIME_TYPES, new String[] {"application/json", "text/csv", "text/comma-separated-values", "text/plain", "application/octet-stream"});
-                startActivityForResult(i, PICK_FILE);
-            } catch (Exception ignored) {
+    private void handle(String line) {
+        String[] p = line.split("\t", 2);
+        String arg = p.length > 1 ? p[1] : "";
+        switch (p[0]) {
+            case "url":
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(arg)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                } catch (Exception ignored) {
+                }
+                break;
+            case "pick":
+                try {
+                    Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    i.addCategory(Intent.CATEGORY_OPENABLE);
+                    i.setType("*/*");
+                    startActivityForResult(i, PICK_FILE);
+                } catch (Exception ignored) {
+                }
+                break;
+            case "back":
+                moveTaskToBack(true);
+                break;
+            case "install":
+                install(arg);
+                break;
+            case "haptic":
+                int kind = "strong".equals(arg) ? HapticFeedbackConstants.CONTEXT_CLICK
+                        : "tick".equals(arg) ? HapticFeedbackConstants.CLOCK_TICK
+                        : HapticFeedbackConstants.KEYBOARD_TAP;
+                getWindow().getDecorView().performHapticFeedback(kind);
+                break;
+            default:
+                break;
+        }
+    }
+
+    /** Open Android's installer for a downloaded update. */
+    private void install(String name) {
+        try {
+            if (!getPackageManager().canRequestPackageInstalls()) {
+                // first time: Android asks the user to allow updates from tunebox
+                startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
+                return;
             }
-        });
+            Uri uri = Uri.parse("content://" + ApkProvider.AUTHORITY + "/" + name);
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(uri, "application/vnd.android.package-archive");
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception ignored) {
+        }
     }
 
     @Override
@@ -125,22 +189,5 @@ public class MainActivity extends NativeActivity {
             } catch (Exception ignored) {
             }
         }).start();
-    }
-
-    /** Called from Rust. */
-    public void openUrl(final String url) {
-        runOnUiThread(() -> {
-            try {
-                Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(i);
-            } catch (Exception ignored) {
-            }
-        });
-    }
-
-    /** Called from Rust whenever the song or play state changes. */
-    public void setNowPlaying(final String title, final String artist, final boolean playing) {
-        PlaybackService.update(getApplicationContext(), title, artist, playing);
     }
 }
