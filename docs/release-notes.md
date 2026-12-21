@@ -4,10 +4,16 @@
 |---|---|
 | **Windows** | [tunebox-windows-x64.zip](https://github.com/xdvae/music_thing/releases/latest/download/tunebox-windows-x64.zip). Extract it, then double-click `tunebox.exe` |
 | **Linux** | [tunebox-linux-x64.tar.gz](https://github.com/xdvae/music_thing/releases/latest/download/tunebox-linux-x64.tar.gz). Extract it, then run `./tunebox` |
+| **Android** (beta) | [tunebox-android-arm64.apk](https://github.com/xdvae/music_thing/releases/latest/download/tunebox-android-arm64.apk). Open it on your phone and tap Install |
 
 No installer is needed: everything it needs is in the folder. On Windows, if you see *"Windows protected your PC"*, click **More info → Run anyway** (the app isn't code-signed).
 
-## What's new in v1.1.0
+## What's new in v1.2.0
+
+- **Android app (beta)**: the full tunebox on your phone. Plays in the background, with a media notification and lock-screen controls. The phone layout will get polished next.
+- Songs play on desktop even without yt-dlp.
+
+## Also new since v1.0 (v1.1.0)
 
 - **Faster instant play**, the Mochy Desktop way: visionOS → iPad → Android stream links, checked and streamed in 1 MB pieces
 - **Crossfade, skip silence, even volume and an equaliser**

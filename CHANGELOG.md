@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.2.0
+
+**Android app (beta)**
+- tunebox now runs on Android phones (64-bit, Android 8+), as `tunebox-android-arm64.apk`.
+- Same app and features as desktop: instant play, lyrics, crossfade, Spotify import, ASCII covers.
+- Keeps playing with the screen off or in another app, and moves on to the next song in the background.
+- Media notification with previous / play-pause / next, also on the lock screen and for headphone buttons.
+- The phone's back button goes back, and leaves the app (still playing) from Home.
+- No yt-dlp needed: songs stream and download straight from YouTube.
+
+**Desktop**
+- yt-dlp is now only a backup: songs play even without it.
+
+
 ## v1.1.0
 
 **Playback**

@@ -119,7 +119,7 @@ impl Shell {
         let _ = EGUI_CTX.set(cc.egui_ctx.clone());
         let app = Arc::new(Mutex::new(SendApp(App::new(cc))));
         let last_frame = Arc::new(Mutex::new(Instant::now()));
-        let (a, lf, ctx) = (app.clone(), last_frame.clone(), cc.egui_ctx.clone());
+        let (a, lf) = (app.clone(), last_frame.clone());
         static SAVED: AtomicBool = AtomicBool::new(false);
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_millis(250));
@@ -135,7 +135,6 @@ impl Shell {
                     g.0.save_all();
                 }
             }
-            ctx.request_repaint();
         });
         Self { app, last_frame }
     }

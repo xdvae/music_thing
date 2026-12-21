@@ -7,13 +7,15 @@
 <p align="center">
   A fast, minimal desktop music player with an ASCII art look.<br>
   Search YouTube Music, click a song, and it plays right away.<br>
-  For Windows and Linux. Built in Rust.
+  For Windows, Linux and Android. Built in Rust.
 </p>
 
 <p align="center">
   <a href="https://github.com/xdvae/music_thing/releases/latest/download/tunebox-windows-x64.zip"><b>⬇ Download for Windows</b></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/xdvae/music_thing/releases/latest/download/tunebox-linux-x64.tar.gz"><b>⬇ Download for Linux</b></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/xdvae/music_thing/releases/latest/download/tunebox-android-arm64.apk"><b>⬇ Download for Android</b></a> (beta)
   &nbsp;·&nbsp;
   <a href="https://github.com/xdvae/music_thing/releases">All releases</a>
 </p>
@@ -38,6 +40,13 @@ tar xzf tunebox-linux-x64.tar.gz
 ./tunebox/tunebox
 ```
 You need a normal desktop with sound (ALSA or PulseAudio/PipeWire).
+
+### Android (beta)
+1. On your phone, download **[tunebox-android-arm64.apk](https://github.com/xdvae/music_thing/releases/latest/download/tunebox-android-arm64.apk)** and open it.
+2. If asked, allow your browser to install apps, then tap **Install**. (Play Protect may warn about an unknown app; tap **Install anyway**.)
+3. Allow notifications so the player shows on your lock screen.
+
+Needs Android 8 or newer on a 64-bit phone (almost every phone from the last few years). It's the same app as on desktop: music keeps playing with the screen off, and the notification has previous / play-pause / next. The layout isn't tuned for phones yet. Downloads go to the app's own `Music` folder. New versions install over the old one.
 
 ## Features
 

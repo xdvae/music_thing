@@ -12,7 +12,8 @@ android {
     defaultConfig {
         applicationId 'com.xdvae.tunebox'
         minSdk 26
-        targetSdk 35
+        // 34: Android 15 would otherwise draw the app under the status bar
+        targetSdk 34
         versionCode((project.findProperty('versionCode') ?: '1') as int)
         versionName(project.findProperty('versionName') ?: 'dev')
         ndk { abiFilters 'arm64-v8a' }
