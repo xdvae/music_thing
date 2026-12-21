@@ -209,6 +209,9 @@ enum SeekCmd {
     /// Still downloading: start a new decoder at the part of the song that
     /// holds `to` (that part is downloaded first).
     Partial { req: u64, deck: usize, to: Duration, stream: Arc<Stream>, paused: bool, ctl: Arc<FxCtl> },
+    /// Put a new song on a deck. Emptying a player waits for the audio
+    /// thread, so it's never done on the UI thread.
+    Start { req: u64, deck: usize, src: Fx<BoxSource>, play: bool, old: Option<Arc<Stream>> },
 }
 
 /// Two players on one output, so one song can fade out while the next
@@ -293,6 +296,8 @@ pub struct App {
     /// Where each deck's current source starts in the song (ms), for sources
     /// that begin part-way through.
     pos_base: Arc<[AtomicU64; 2]>,
+    /// The stream each deck is playing (so it can be let go of).
+    deck_stream: [Option<Arc<Stream>>; 2],
     pub viz: Vec<f32>,
     pub seek_drag: Option<f32>,
     pub scrub: Option<Scrub>,
@@ -416,6 +421,7 @@ impl App {
             shuffle_pick: std::cell::Cell::new(None),
             playing_flag: Arc::default(),
             pos_base: Arc::new([AtomicU64::new(0), AtomicU64::new(0)]),
+            deck_stream: [None, None],
             viz: vec![0.0; 26],
             seek_drag: None,
             scrub: None,
@@ -837,11 +843,7 @@ impl App {
         // while (or forever, at the very end of a song). Doing it here keeps
         // the window responsive no matter what.
         std::thread::spawn(move || {
-            while let Ok(mut cmd) = srx.recv() {
-                // Only the newest request matters.
-                while let Ok(newer) = srx.try_recv() {
-                    cmd = newer;
-                }
+            let run = |cmd: SeekCmd| {
                 match cmd {
                     SeekCmd::Seek { req, deck, to } => {
                         base[deck].store(0, Ordering::Relaxed);
@@ -849,6 +851,7 @@ impl App {
                         let _ = tx.send(Msg::Seeked { req, rebuilt: false });
                     }
                     SeekCmd::Rebuild { req, deck, to, stream, paused, ctl } => {
+                        stream.detach_readers();
                         if let Ok(src) = open_complete(&stream) {
                             let p = &decks[deck];
                             p.clear();
@@ -862,6 +865,7 @@ impl App {
                         let _ = tx.send(Msg::Seeked { req, rebuilt: true });
                     }
                     SeekCmd::Partial { req, deck, to, stream, paused, ctl } => {
+                        stream.detach_readers();
                         match open_at(&stream, to) {
                             Ok(src) => {
                                 let p = &decks[deck];
@@ -876,8 +880,33 @@ impl App {
                         }
                         let _ = tx.send(Msg::Seeked { req, rebuilt: false });
                     }
+                    SeekCmd::Start { req, deck, src, play, old } => {
+                        if let Some(o) = old {
+                            o.detach_readers();
+                        }
+                        let p = &decks[deck];
+                        p.clear();
+                        base[deck].store(0, Ordering::Relaxed);
+                        p.append(src);
+                        if play {
+                            p.play();
+                        } else {
+                            p.pause();
+                        }
+                        let _ = tx.send(Msg::Seeked { req, rebuilt: false });
+                    }
                 }
                 ctx.request_repaint();
+            };
+            while let Ok(mut cmd) = srx.recv() {
+                // Only the newest seek matters, but every song start is done.
+                while let Ok(newer) = srx.try_recv() {
+                    if matches!(cmd, SeekCmd::Start { .. }) {
+                        run(cmd);
+                    }
+                    cmd = newer;
+                }
+                run(cmd);
             }
         });
         self.seeker = Some(stx);
@@ -924,14 +953,13 @@ impl App {
         if !crossfading {
             self.crossfade_in = None;
         }
-        if let Some(a) = &self.audio {
+        if self.audio.is_some() {
             if crossfading {
-                a.decks[self.deck].clear();
+                self.release_deck(self.deck);
             } else {
                 // a normal change: stop both decks (ends any crossfade)
-                for d in &a.decks {
-                    d.clear();
-                }
+                self.release_deck(0);
+                self.release_deck(1);
                 if let Some((_, _, _, Some(st))) = self.fading.take() {
                     st.cancel();
                 }
@@ -1020,6 +1048,21 @@ impl App {
         }
     }
 
+    /// Empty a deck without waiting: its stream readers let go first, so
+    /// the audio thread is never stuck on bytes that aren't coming, and the
+    /// UI thread never waits on the audio thread.
+    fn release_deck(&mut self, d: usize) {
+        if let Some(s) = self.deck_stream[d].take() {
+            s.detach_readers();
+        }
+        if let Some(a) = &self.audio {
+            let p = &a.decks[d];
+            for _ in 0..p.len() {
+                p.skip_one();
+            }
+        }
+    }
+
     fn start_source(&mut self, src: BoxSource, seekable: bool) {
         if self.audio.is_none() {
             return;
@@ -1035,22 +1078,25 @@ impl App {
         let loudness = self.current.as_ref().and_then(|s| s.loudness());
         let wrapped = self.wrap(src, ctl.clone(), loudness);
         self.deck_ctl[self.deck] = Some(ctl);
-        let Some(p) = self.player().cloned() else { return };
-        p.clear();
+        let Some(tx) = self.seeker.clone() else { return };
         self.pos_base[self.deck].store(0, Ordering::Relaxed);
-        p.append(wrapped);
         self.seekable = seekable;
         self.state = State::Playing;
-        match self.resuming {
+        // Streaming a restored song: stay paused until it can jump (see poll).
+        let play = !matches!(self.resuming, Some(_) if !seekable);
+        self.seek_req += 1;
+        let req = self.seek_req;
+        let old = std::mem::replace(&mut self.deck_stream[self.deck], self.current.clone());
+        let old = old.filter(|o| self.current.as_ref().is_none_or(|c| !Arc::ptr_eq(o, c)));
+        let _ = tx.send(SeekCmd::Start { req, deck: self.deck, src: wrapped, play, old });
+        // until the audio thread has it, don't treat the empty player as "song over"
+        self.pending_seek = Some((self.resuming.map(|r| r.0).unwrap_or_default(), Instant::now()));
+        if let Some((at, _)) = self.resuming {
             // A downloaded file can jump straight there.
-            Some((at, _)) if seekable => {
-                p.play();
+            if seekable {
                 self.resuming = None;
                 self.seek(at);
             }
-            // Streaming: stay paused until enough is loaded to jump (see poll).
-            Some(_) => p.pause(),
-            None => p.play(),
         }
         if let Some(t) = self.play_started.take() {
             log_timing(t.elapsed());
@@ -1151,7 +1197,7 @@ impl App {
                     let _ = tx.send(SeekCmd::Rebuild { req, deck, to, stream: s, paused: self.is_paused(), ctl });
                 }
                 // still downloading: start again from the right part of the song
-                Some(s) if s.is_sparse() && s.index().is_some() => {
+                Some(s) if s.index().is_some() => {
                     let ctl = FxCtl::new(1.0);
                     self.deck_ctl[deck] = Some(ctl.clone());
                     let _ = tx.send(SeekCmd::Partial { req, deck, to, stream: s, paused: self.is_paused(), ctl });
@@ -1221,9 +1267,7 @@ impl App {
     /// Nothing left in the queue: keep going with similar songs (if that's
     /// on), otherwise stop cleanly.
     fn queue_ran_out(&mut self) {
-        if let Some(p) = self.player() {
-            p.clear();
-        }
+        self.release_deck(self.deck);
         self.state = State::Idle;
         self.fx.clear_levels();
         self.pending_seek = None;
@@ -1717,7 +1761,7 @@ impl App {
                             self.pending_seek = Some((at, Instant::now()));
                         }
                     }
-                } else if let Some(s) = self.current.clone().filter(|s| s.is_sparse() && s.index().is_some()) {
+                } else if let Some(s) = self.current.clone().filter(|s| s.index().is_some()) {
                     // jump there now; that part downloads first
                     self.resuming = None;
                     if let Some(tx) = &self.seeker {
@@ -1761,9 +1805,7 @@ impl App {
         if let Some((deck, at, secs, _)) = &self.fading {
             if at.elapsed().as_secs_f32() > secs + 0.25 {
                 let deck = *deck;
-                if let Some(p) = self.audio.as_ref().map(|a| &a.decks[deck]) {
-                    p.clear();
-                }
+                self.release_deck(deck);
                 if let Some((_, _, _, Some(st))) = self.fading.take() {
                     st.cancel();
                 }

@@ -29,7 +29,7 @@ public class RestartActivity extends Activity {
             Process.killProcess(old);
         }
         new Handler(Looper.getMainLooper()).postDelayed(() -> {
-            Intent i = new Intent(this, LaunchActivity.class);
+            Intent i = new Intent(this, MainActivity.class);
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
             startActivity(i);
             finish();

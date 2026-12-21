@@ -189,7 +189,7 @@ public class PlaybackService extends Service {
         session.setMetadata(md.build());
         setState(pos);
 
-        Intent open = new Intent(this, LaunchActivity.class);
+        Intent open = new Intent(this, MainActivity.class);
         PendingIntent content = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification.Builder b = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat_tunebox)

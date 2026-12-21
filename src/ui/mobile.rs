@@ -103,7 +103,7 @@ fn kicker_id() -> Id {
     Id::unique("m-kicker")
 }
 
-const INTRO_HOLD: f32 = 0.22;
+const INTRO_HOLD: f32 = 0.55;
 const INTRO_FLY: f32 = 0.9;
 
 thread_local! {
@@ -299,7 +299,14 @@ fn intro_overlay(app: &App, ui: &Ui, full: Rect) {
     let arc = (fly.clamp(0.0, 1.0) * std::f32::consts::PI).sin() * 28.0;
     r = r.translate(vec2(arc * 0.4, -arc));
     if let Some(tex) = logo_big(ctx) {
-        let glow_a = (1.0 - u).clamp(0.0, 1.0);
+        // the glow comes up softly behind the logo (lights coming on), then
+        // fades as the logo flies off
+        let t = INTRO_T.with(|c| c.get()).unwrap_or(0.0);
+        let on = {
+            let x = (t / (INTRO_HOLD * 0.9)).clamp(0.0, 1.0);
+            x * x * (3.0 - 2.0 * x)
+        };
+        let glow_a = on * (1.0 - u).clamp(0.0, 1.0).powf(1.5);
         motion::glow(&p, r.center(), r.width() * 1.1, accent().gamma_multiply(0.35 * glow_a));
         p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
@@ -1402,6 +1409,17 @@ fn heart_v(p: &egui::Painter, c: Pos2, size: f32, filled: bool, col: Color32) {
     p.add(Shape::closed_line(pts, Stroke::new(1.8, col)));
 }
 
+/// Two arrows pointing out to the corners (open full screen).
+fn icon_expand(p: &egui::Painter, c: Pos2, s: f32, col: Color32) {
+    let st = Stroke::new(1.7, col);
+    for d in [vec2(1.0, -1.0), vec2(-1.0, 1.0)] {
+        let tip = c + d * s;
+        p.line_segment([c + d * (s * 0.25), tip], st);
+        p.line_segment([tip, tip - vec2(d.x * s * 0.75, 0.0)], st);
+        p.line_segment([tip, tip - vec2(0.0, d.y * s * 0.75)], st);
+    }
+}
+
 /// "Jump 10 seconds" button: a round arrow with 10 in it.
 fn icon_jump(p: &egui::Painter, c: Pos2, r: f32, forward: bool, col: Color32) {
     let dir = if forward { 1.0 } else { -1.0 };
@@ -1474,8 +1492,15 @@ fn m_controls(app: &mut App, ui: &Ui, p: &egui::Painter, cx: f32, cy: f32, width
     }
 }
 
-/// Open the full-screen panel on a tab.
-fn open_panel(app: &mut App, ctx: &egui::Context, tab: NpTab, t: &Track) {
+/// Where the open panel grew from (the card that was tapped).
+fn panel_from_id() -> Id {
+    Id::unique("m-panel-from")
+}
+
+/// Open a card full screen (lyrics, up next or more like this): it grows
+/// out of the card `from`.
+fn open_panel(app: &mut App, ctx: &egui::Context, tab: NpTab, t: &Track, from: Rect) {
+    ctx.data_mut(|d| d.insert_temp(panel_from_id(), from));
     app.np_tab = tab;
     match tab {
         NpTab::Lyrics => {
@@ -1506,10 +1531,10 @@ fn lyrics_card(app: &mut App, ui: &Ui, p: &egui::Painter, x: f32, y: f32, w: f32
     let ex = Rect::from_center_size(pos2(rr.right() - 34.0, rr.top() + 31.0), vec2(56.0, 30.0));
     let exr = click(ui, ex, "m-lyr-expand");
     p.rect_filled(ex, CornerRadius::same(15), Color32::from_black_alpha(60));
-    text(p, ex.center(), Align2::CENTER_CENTER, "⤢", f(15.0, Fam::Body), Color32::WHITE, 0.0, None);
+    icon_expand(p, ex.center(), 6.0, Color32::WHITE);
     if resp.clicked() || exr.clicked() {
         buzz(app, "tap");
-        open_panel(app, &ui.ctx().clone(), NpTab::Lyrics, t);
+        open_panel(app, &ui.ctx().clone(), NpTab::Lyrics, t, r);
     }
     let body = Rect::from_min_max(rr.min + vec2(20.0, 60.0), rr.max - vec2(20.0, 18.0));
     let pc = p.with_clip_rect(body.intersect(p.clip_rect()));
@@ -1571,7 +1596,7 @@ fn list_card(app: &mut App, ui: &Ui, p: &egui::Painter, x: f32, y: f32, w: f32, 
     let all = Rect::from_min_size(pos2(r.right() - 96.0, r.top() + 12.0), vec2(84.0, 40.0));
     if click(ui, all, ("m-card-all", title_s)).clicked() {
         buzz(app, "tap");
-        open_panel(app, &ui.ctx().clone(), tab, t);
+        open_panel(app, &ui.ctx().clone(), tab, t, r);
     }
     text(p, pos2(all.right() - 8.0, all.center().y), Align2::RIGHT_CENTER, "See all", f(13.5, Fam::Medium), lk().muted, 0.0, None);
     if n == 0 {
@@ -1645,7 +1670,9 @@ fn now_playing_m(app: &mut App, ui: &mut Ui, r: Rect, top: f32, bottom: f32, h: 
     let mut sc: f32 = ctx.data(|d| d.get_temp(scroll_id)).unwrap_or(0.0);
     let mut sv: f32 = ctx.data(|d| d.get_temp(vel_id)).unwrap_or(0.0);
     let cov_zone: Rect = ctx.data(|d| d.get_temp(Id::unique("m-np-covzone"))).unwrap_or(Rect::NOTHING);
-    let sresp = ui.interact(full, ui.scope_id().with("m-np-swipe"), Sense::drag());
+    let panel_up: bool = ctx.data(|d| d.get_temp(panel_id()).unwrap_or(false));
+    // (with a card open full screen, it takes the gestures instead)
+    let sresp = ui.interact(full, ui.scope_id().with("m-np-swipe"), if panel_up { Sense::hover() } else { Sense::drag() });
     if sresp.drag_started() {
         ctx.data_mut(|d| d.insert_temp::<u8>(axis_id, 0));
         sv = 0.0;
@@ -1710,7 +1737,7 @@ fn now_playing_m(app: &mut App, ui: &mut Ui, r: Rect, top: f32, bottom: f32, h: 
         }
     }
     // mouse wheel (desktop testing)
-    if sresp.hovered() || ui.rect_contains_pointer(full) {
+    if !panel_up && (sresp.hovered() || ui.rect_contains_pointer(full)) {
         let wheel = ctx.input(|i| i.smooth_scroll_delta.y);
         if wheel != 0.0 {
             sc -= wheel;
@@ -1902,9 +1929,12 @@ fn now_playing_m(app: &mut App, ui: &mut Ui, r: Rect, top: f32, bottom: f32, h: 
         None => spring(&ctx, pid, if open { 1.0 } else { 0.0 }, 0.42, 0.86),
     };
     if k > 0.001 {
-        ui.painter().rect_filled(full, CornerRadius::ZERO, Color32::from_black_alpha((k.clamp(0.0, 1.0) * 110.0) as u8));
-        let pr = Rect::from_min_max(pos2(full.left(), full.top() + top + 8.0), full.max).translate(vec2(0.0, (1.0 - k) * full.height()));
-        np_panel(app, ui, pr, bottom, &t);
+        // the card grows to fill the screen (and shrinks back into it)
+        let from: Rect = ctx.data(|d| d.get_temp(panel_from_id())).unwrap_or_else(|| Rect::from_min_size(pos2(full.left() + 24.0, full.bottom()), vec2(full.width() - 48.0, 120.0)));
+        let kk = k.clamp(0.0, 1.06);
+        ui.painter().rect_filled(full, CornerRadius::ZERO, Color32::from_black_alpha((kk.min(1.0) * 120.0) as u8));
+        let pr = motion::lerp_rect(from, full, kk);
+        np_panel(app, ui, pr, kk, top, bottom, &t, tint);
     }
 }
 
@@ -1932,17 +1962,22 @@ fn seek_bar(app: &mut App, ui: &Ui, p: &egui::Painter, r: Rect) {
     p.circle_filled(pos2(r.left() + r.width() * frac, r.center().y), knob, lk().text);
 }
 
-fn np_panel(app: &mut App, ui: &mut Ui, r: Rect, bottom: f32, t: &Track) {
-    let p = ui.painter().clone();
-    sheet_bg(&p, r);
-    // grab handle + close
-    p.rect_filled(Rect::from_center_size(pos2(r.center().x, r.top() + 10.0), vec2(40.0, 4.0)), CornerRadius::same(2), lk().dim);
-    // grab the top of the panel and pull it down to close it; it follows
-    // the finger and keeps its speed when let go
+fn np_panel(app: &mut App, ui: &mut Ui, r: Rect, k: f32, top: f32, bottom: f32, t: &Track, tint: Color32) {
     let ctx = ui.ctx().clone();
-    let head = Rect::from_min_size(r.min, vec2(r.width(), 70.0));
-    let hresp = ui.interact(head, ui.scope_id().with("m-panel-head"), Sense::click_and_drag());
+    let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+    let lyrics = app.np_tab == NpTab::Lyrics;
+    let bg = if lyrics { tint.lerp_to_gamma(Color32::BLACK, 0.25) } else { lk().bg.lerp_to_gamma(Color32::WHITE, 0.055) };
+    let radius = (20.0 * (1.0 - k.min(1.0)) + 0.5) as u8;
+    p.rect_filled(r, CornerRadius::same(radius), bg);
+    // the content shows once it has room
+    let a = ((k - 0.4) / 0.5).clamp(0.0, 1.0);
+    let ink = if lyrics { Color32::WHITE } else { lk().text };
+
+    // header: title, the song, and a collapse button; drag it down to close
+    let hy = r.top() + top * k.min(1.0) + 10.0;
+    let head = Rect::from_min_max(pos2(r.left(), r.top()), pos2(r.right(), hy + 56.0));
     let drag_id = Id::unique("m-panel-drag");
+    let hresp = ui.interact(head, ui.scope_id().with("m-panel-head"), Sense::drag());
     if hresp.dragged() {
         let cur: f32 = ctx.data(|d| d.get_temp::<Option<f32>>(drag_id).flatten()).unwrap_or(0.0);
         ctx.data_mut(|d| d.insert_temp(drag_id, Some((cur + hresp.drag_delta().y).max(0.0))));
@@ -1952,38 +1987,44 @@ fn np_panel(app: &mut App, ui: &mut Ui, r: Rect, bottom: f32, t: &Track) {
         ctx.data_mut(|d| d.insert_temp::<Option<f32>>(drag_id, None));
         let v = ctx.input(|i| i.pointer.velocity().y);
         let hgt = r.height().max(1.0);
-        let close = if v.abs() > 500.0 { v > 0.0 } else { px > hgt * 0.25 };
+        let close = if v.abs() > 500.0 { v > 0.0 } else { px > hgt * 0.2 };
         spring_set(&ctx, Id::unique("m-np-panel-spring"), 1.0 - px / hgt, -v / hgt);
         if close {
             buzz(app, "tick");
             ctx.data_mut(|d| d.insert_temp(panel_id(), false));
         }
     }
-    // a tap on the handle closes it too
-    if hresp.clicked() && hresp.interact_pointer_pos().is_some_and(|p| p.y < r.top() + 20.0) {
+    let pa = p.clone();
+    let title_s = match app.np_tab {
+        NpTab::Lyrics => "Lyrics",
+        NpTab::Queue => "Up next",
+        NpTab::Similar => "More like this",
+    };
+    let fade = |c: Color32| c.gamma_multiply(a);
+    pa.rect_filled(Rect::from_center_size(pos2(r.center().x, hy), vec2(36.0, 4.0)), CornerRadius::same(2), fade(ink.gamma_multiply(0.35)));
+    text(&pa, pos2(r.left() + 22.0, hy + 14.0), Align2::LEFT_TOP, title_s, f(20.0, Fam::Display), fade(ink), -0.4, None);
+    text(&pa, pos2(r.left() + 22.0, hy + 40.0), Align2::LEFT_TOP, &format!("{} · {}", t.title, t.artist), f(12.5, Fam::Body), fade(ink.gamma_multiply(0.7)), 0.0, Some(r.width() - 100.0));
+    let cb = Rect::from_center_size(pos2(r.right() - 36.0, hy + 32.0), vec2(44.0, 44.0));
+    let cresp = click(ui, cb, "m-panel-collapse");
+    let press = motion::press(ui, &cresp);
+    pa.circle_filled(cb.center(), 20.0 * (1.0 - 0.08 * press), fade(Color32::from_black_alpha(70)));
+    chevron(&pa, cb.center() + vec2(0.0, 1.0), 12.0, "down", fade(ink));
+    if cresp.clicked() && a > 0.5 {
+        buzz(app, "tap");
         ctx.data_mut(|d| d.insert_temp(panel_id(), false));
     }
-    let tabs = [(NpTab::Lyrics, "Lyrics"), (NpTab::Queue, "Up next"), (NpTab::Similar, "Related")];
-    let sel = tabs.iter().position(|(k, _)| *k == app.np_tab).unwrap_or(0);
-    let seg = Rect::from_min_size(pos2(r.left() + M, r.top() + 22.0), vec2(r.width() - 2.0 * M, 38.0));
-    if let Some(i) = segmented(ui, &p, seg, &["Lyrics", "Up next", "Related"], sel, "m-panel-seg") {
-        app.np_tab = tabs[i].0;
-        match app.np_tab {
-            NpTab::Lyrics => {
-                app.lyrics_scrolled = None;
-                app.ensure_lyrics();
-            }
-            NpTab::Similar => app.load_similar(t),
-            NpTab::Queue => {}
-        }
+
+    let body = Rect::from_min_max(pos2(r.left(), hy + 66.0), pos2(r.right(), r.bottom() - bottom));
+    if a <= 0.0 || body.height() < 40.0 {
+        return;
     }
-    let body = Rect::from_min_max(pos2(r.left(), seg.bottom() + 12.0), pos2(r.right(), r.bottom() - bottom));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
     child.set_clip_rect(body.intersect(ui.clip_rect()));
+    child.set_opacity(a);
     let ui = &mut child;
     match app.np_tab {
         NpTab::Lyrics => {
-            let lr = Rect::from_min_max(pos2(body.left() + M, body.top() + 34.0), pos2(body.right() - M, body.bottom() - 8.0));
+            let lr = Rect::from_min_max(pos2(body.left() + 22.0, body.top() + 30.0), pos2(body.right() - 22.0, body.bottom() - 8.0));
             lyrics_panel(app, ui, lr);
         }
         NpTab::Queue => {

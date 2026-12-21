@@ -124,6 +124,8 @@ pub struct Stream {
     /// Where a reader is waiting for bytes (the downloader jumps there).
     want: Mutex<Option<u64>>,
     index: Mutex<Option<Arc<Index>>>,
+    /// Readers made before the last `detach_readers` stop at once.
+    epoch: std::sync::atomic::AtomicU64,
     grew: Condvar,
     done: AtomicBool,
     failed: AtomicBool,
@@ -211,12 +213,20 @@ impl Stream {
 
     /// A reader starting at the beginning of the song.
     pub fn reader(self: &Arc<Self>) -> MemReader {
-        MemReader { s: self.clone(), pos: 0 }
+        self.reader_at(0)
+    }
+
+    /// Make every existing reader end now (its decoder is being replaced),
+    /// so nothing waits on bytes nobody needs any more.
+    pub fn detach_readers(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.want.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.grew.notify_all();
     }
 
     /// A reader starting at byte `pos`.
     pub fn reader_at(self: &Arc<Self>, pos: u64) -> MemReader {
-        MemReader { s: self.clone(), pos }
+        MemReader { s: self.clone(), pos, epoch: self.epoch.load(Ordering::Acquire) }
     }
 
     /// Wait until at least `min` bytes arrived (or the stream ended).
@@ -260,6 +270,7 @@ impl Stream {
 pub struct MemReader {
     s: Arc<Stream>,
     pos: u64,
+    epoch: u64,
 }
 
 impl MemReader {
@@ -279,7 +290,7 @@ impl Read for MemReader {
         let mut stall = Duration::ZERO;
         let mut data = self.s.data.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if self.s.cancelled.load(Ordering::Acquire) {
+            if self.s.cancelled.load(Ordering::Acquire) || self.s.epoch.load(Ordering::Acquire) != self.epoch {
                 return Ok(0);
             }
             if let Some(end) = data.avail_end(self.pos) {
@@ -672,6 +683,7 @@ fn new_stream(id: &str) -> Arc<Stream> {
         data: Mutex::new(Buf::default()),
         want: Mutex::new(None),
         index: Mutex::new(None),
+        epoch: Default::default(),
         grew: Condvar::new(),
         done: AtomicBool::new(false),
         failed: AtomicBool::new(false),
@@ -785,6 +797,7 @@ mod tests {
             data: Mutex::new(Buf::default()),
             want: Mutex::new(None),
             index: Mutex::new(None),
+            epoch: Default::default(),
             grew: Condvar::new(),
             done: AtomicBool::new(false),
             failed: AtomicBool::new(false),

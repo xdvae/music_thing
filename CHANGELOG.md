@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.4.2
+
+**Android**
+- Fixed: the app could freeze ("tunebox isn't responding") when a song changed or you jumped around in it. Starting and stopping songs never waits on the audio any more.
+- Lyrics, Up next and More like this now open full screen by growing out of their card, and shrink back into it. Each shows only its own content (no more tabs), with a collapse button at the top right; you can also drag the top down, or press back.
+- New expand icon on the lyrics card (the old one didn't show on some phones).
+- Opening the app: no black screen between the splash and the app. The glow behind the logo fades in softly before the logo flies to its place.
+- Seeking also works on songs that load without a known size.
+
 ## v1.4.1
 
 **Android**

@@ -8,6 +8,12 @@
 
 No installer is needed: everything it needs is in the folder. On Windows, if you see *"Windows protected your PC"*, click **More info → Run anyway** (the app isn't code-signed).
 
+## What's new in v1.4.2
+
+- **Fixed the freeze** ("isn't responding") when changing or seeking songs
+- **Lyrics, Up next and More like this open full screen** from their card, with a proper collapse button
+- **Smoother start-up**: no black screen, and a soft glow before the logo flies into place
+
 ## What's new in v1.4.1
 
 - **Seek anywhere, right away**, plus 10-second back / forward buttons
