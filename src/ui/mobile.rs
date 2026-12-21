@@ -640,6 +640,10 @@ fn rows(app: &mut App, ui: &mut Ui, tracks: &[Track], id: &str, kind: u8) {
         let sheet = Sheet { track: t.clone(), idx: i, kind };
         if mresp.clicked() || resp.long_touched() || resp.secondary_clicked() {
             open_sheet(ui, sheet);
+        } else if resp.clicked() && kind == 3 {
+            // songs under the player: play next, so Previous comes back
+            buzz(app, "tap");
+            app.play_now_keep(t.clone());
         } else if resp.clicked() {
             app.play_at(tracks.to_vec(), i);
         }
@@ -1565,7 +1569,8 @@ fn lyrics_card(app: &mut App, ui: &Ui, p: &egui::Painter, x: f32, y: f32, w: f32
             for (k, l) in lines.iter().enumerate().skip(first.saturating_sub(2)).take(14) {
                 let txt = if l.text.trim().is_empty() { "♪" } else { l.text.trim() };
                 let sung = cur.is_some_and(|c| k < c);
-                let col = if Some(k) == cur { Color32::WHITE } else if sung { Color32::from_white_alpha(150) } else { Color32::from_black_alpha(170) };
+                // sung lines softer, lines still to come a light grey
+                let col = if Some(k) == cur { Color32::WHITE } else if sung { Color32::from_white_alpha(105) } else { Color32::from_white_alpha(160) };
                 let g = th::layout_wrap(&pc, txt, f(21.0, Fam::Display), col, -0.3, body.width(), 3, Some(25.0));
                 if k == first {
                     cur_y = Some(yy);
@@ -1585,25 +1590,24 @@ fn lyrics_card(app: &mut App, ui: &Ui, p: &egui::Painter, x: f32, y: f32, w: f32
     h
 }
 
-/// A small card with a few songs (up next / more like this). Returns its height.
+/// A small card with a few songs (up next / more like this), with a
+/// "Show all" button of its own at the bottom, away from the songs.
+/// Tapping a song plays it next, so Previous comes back here.
+/// Returns its height.
 fn list_card(app: &mut App, ui: &Ui, p: &egui::Painter, x: f32, y: f32, w: f32, title_s: &str, tracks: &[Track], empty: &str, tab: NpTab, t: &Track, queue_start: Option<usize>) -> f32 {
     let n = tracks.len().min(4);
-    let row = 60.0;
-    let h = 64.0 + if n == 0 { 40.0 } else { n as f32 * row } + 12.0;
+    let row = 64.0;
+    let rows_h = if n == 0 { 40.0 } else { n as f32 * row };
+    let button = n > 0;
+    let h = 58.0 + rows_h + if button { 66.0 } else { 16.0 };
     let r = Rect::from_min_size(pos2(x, y), vec2(w, h));
     p.rect_filled(r, CornerRadius::same(20), Color32::from_white_alpha(14));
-    text(p, r.min + vec2(20.0, 22.0), Align2::LEFT_TOP, title_s, f(17.0, Fam::Medium), lk().text, 0.0, None);
-    let all = Rect::from_min_size(pos2(r.right() - 96.0, r.top() + 12.0), vec2(84.0, 40.0));
-    if click(ui, all, ("m-card-all", title_s)).clicked() {
-        buzz(app, "tap");
-        open_panel(app, &ui.ctx().clone(), tab, t, r);
-    }
-    text(p, pos2(all.right() - 8.0, all.center().y), Align2::RIGHT_CENTER, "See all", f(13.5, Fam::Medium), lk().muted, 0.0, None);
+    text(p, r.min + vec2(20.0, 20.0), Align2::LEFT_TOP, title_s, f(17.0, Fam::Medium), lk().text, 0.0, None);
     if n == 0 {
-        text(p, r.min + vec2(20.0, 62.0), Align2::LEFT_TOP, empty, f(14.0, Fam::Body), lk().muted, 0.0, Some(w - 40.0));
+        text(p, r.min + vec2(20.0, 56.0), Align2::LEFT_TOP, empty, f(14.0, Fam::Body), lk().muted, 0.0, Some(w - 40.0));
     }
     for (k, tr) in tracks.iter().take(n).enumerate() {
-        let rr = Rect::from_min_size(pos2(r.left() + 8.0, r.top() + 62.0 + k as f32 * row), vec2(w - 16.0, row));
+        let rr = Rect::from_min_size(pos2(r.left() + 8.0, r.top() + 54.0 + k as f32 * row), vec2(w - 16.0, row - 4.0));
         let resp = click(ui, rr, ("m-card-row", title_s, k));
         let press = motion::press(ui, &resp);
         if press > 0.01 {
@@ -1617,14 +1621,24 @@ fn list_card(app: &mut App, ui: &Ui, p: &egui::Painter, x: f32, y: f32, w: f32, 
         text(p, pos2(tx, rr.center().y + 3.0), Align2::LEFT_TOP, &tr.artist, f(12.5, Fam::Body), lk().muted, 0.0, Some(tw));
         if resp.clicked() {
             buzz(app, "tap");
-            match queue_start {
-                Some(s0) => app.play_at(app.queue.clone(), s0 + k),
-                None => app.play_at(tracks.to_vec(), k),
-            }
+            app.play_now_keep(tr.clone());
         }
         if resp.long_touched() {
             buzz(app, "strong");
             open_sheet(ui, Sheet { track: tr.clone(), idx: queue_start.map(|s0| s0 + k).unwrap_or(k), kind: if queue_start.is_some() { 2 } else { 0 } });
+        }
+    }
+    if button {
+        // its own row at the bottom, clear of the songs
+        let b = Rect::from_min_size(pos2(r.left() + 16.0, r.bottom() - 56.0), vec2(w - 32.0, 42.0));
+        let bresp = click(ui, b, ("m-card-all", title_s));
+        let press = motion::press(ui, &bresp);
+        let bb = motion::pressed_rect(b, press);
+        p.rect_filled(bb, CornerRadius::same(21), Color32::from_white_alpha(18 + (press * 14.0) as u8));
+        text(p, bb.center(), Align2::CENTER_CENTER, "Show all", f(14.0, Fam::Medium), lk().text, 0.0, None);
+        if bresp.clicked() {
+            buzz(app, "tap");
+            open_panel(app, &ui.ctx().clone(), tab, t, r);
         }
     }
     h
@@ -2030,7 +2044,8 @@ fn np_panel(app: &mut App, ui: &mut Ui, r: Rect, k: f32, top: f32, bottom: f32, 
                     if mresp.clicked() || resp.long_touched() {
                         open_sheet(ui, Sheet { track: tr.clone(), idx: start + k, kind: 2 });
                     } else if resp.clicked() {
-                        app.play_at(queue.clone(), start + k);
+                        buzz(app, "tap");
+                        app.play_now_keep(tr.clone());
                     }
                 }
             });
@@ -2049,7 +2064,7 @@ fn np_panel(app: &mut App, ui: &mut Ui, r: Rect, k: f32, top: f32, bottom: f32, 
                 if list.is_empty() {
                     empty_state(ui, if loading { "Finding similar songs…" } else { "No similar songs found" }, "");
                 }
-                rows(app, ui, &list, "m-similar", 0);
+                rows(app, ui, &list, "m-similar", 3);
             });
         }
     }

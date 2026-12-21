@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.4.4
+
+**Android**
+- Lyrics still to come are a lighter grey, so they're easier to read ahead (in the card and full screen).
+- Tapping a song in Up next or More like this plays it next instead of replacing the queue, so Previous goes back to the song you were listening to.
+- "See all" is now a separate "Show all" button at the bottom of each card, away from the songs, so it's hard to hit a song by mistake.
+- Previous restarts the song only after 5 seconds (press again to go back).
+
 ## v1.4.3
 
 **Android**

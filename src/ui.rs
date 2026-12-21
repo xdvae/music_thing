@@ -2476,9 +2476,10 @@ fn lyrics_panel(app: &mut App, ui: &mut Ui, r: Rect) {
                     let c = if Some(k) == cur {
                         th::TEXT
                     } else if cur.is_some_and(|c| k < c) {
-                        th::MUTED.gamma_multiply(fade)
+                        th::MUTED.gamma_multiply(fade.max(0.55))
                     } else {
-                        th::DIM.gamma_multiply(fade.max(0.6))
+                        // still to come: a light grey that's easy to read ahead
+                        th::MUTED.lerp_to_gamma(th::TEXT, 0.3).gamma_multiply(fade.max(0.8))
                     };
                     job.append(txt, 0.0, fmt(c));
                 }

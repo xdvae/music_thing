@@ -1251,9 +1251,24 @@ impl App {
         }
     }
 
+    /// Play `t` now as the next song in the queue, so Previous goes back to
+    /// the song that was playing (tapping a song under the player).
+    pub fn play_now_keep(&mut self, t: Track) {
+        let mut q = self.queue.clone();
+        let at = if self.now.is_some() && !q.is_empty() { self.queue_pos + 1 } else { 0 };
+        if let Some(i) = q.iter().position(|x| x.id == t.id) {
+            if i >= at {
+                q.remove(i);
+            }
+        }
+        let at = at.min(q.len());
+        q.insert(at, t);
+        self.play_at(q, at);
+    }
+
     pub fn prev(&mut self) {
-        // Like most players: restart if we're more than 3 s in.
-        if self.state == State::Playing && self.position() > Duration::from_secs(3) {
+        // Like most players: restart if we're more than 5 s in (press again to go back).
+        if self.state == State::Playing && self.position() > Duration::from_secs(5) {
             self.seek(Duration::ZERO);
             return;
         }

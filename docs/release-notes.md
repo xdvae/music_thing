@@ -8,6 +8,12 @@
 
 No installer is needed: everything it needs is in the folder. On Windows, if you see *"Windows protected your PC"*, click **More info → Run anyway** (the app isn't code-signed).
 
+## What's new in v1.4.4
+
+- **Lighter grey for lyrics still to come**
+- **Previous goes back** to the song you were on after tapping a song under the player
+- **"Show all" moved** to its own button so you don't hit a song by accident
+
 ## What's new in v1.4.3
 
 - **Fixed the freeze** when closing Lyrics, Up next or More like this
