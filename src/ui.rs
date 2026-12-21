@@ -41,7 +41,13 @@ fn grid_cols(inner: f32, min: f32, gap: f32, max: usize) -> (usize, f32) {
     (cols, ((inner - gap * (cols - 1) as f32) / cols as f32).max(40.0))
 }
 
+mod mobile;
+
 pub fn draw(app: &mut App, ui: &mut Ui) {
+    if mobile::wanted() {
+        mobile::draw(app, ui);
+        return;
+    }
     let win_w = ui.max_rect().width();
     PAD_V.with(|p| p.set(if win_w < 760.0 { 16.0 } else if win_w < 1100.0 { 24.0 } else { 32.0 }));
     keyboard(app, ui);

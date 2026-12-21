@@ -3,7 +3,7 @@
 //! Java side (`android/…/MainActivity.java`, `PlaybackService.java`) that runs
 //! the media notification.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,30 @@ pub extern "system" fn Java_com_xdvae_tunebox_MainActivity_nativeCommand(_env: J
     }
 }
 
+/// Status bar, navigation bar and keyboard sizes in pixels (from Java).
+static INSET_TOP: AtomicI32 = AtomicI32::new(0);
+static INSET_BOTTOM: AtomicI32 = AtomicI32::new(0);
+static INSET_KEYBOARD: AtomicI32 = AtomicI32::new(0);
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xdvae_tunebox_MainActivity_nativeInsets(_env: JNIEnv, _class: JClass, top: jint, bottom: jint, keyboard: jint) {
+    INSET_TOP.store(top, Ordering::Relaxed);
+    INSET_BOTTOM.store(bottom, Ordering::Relaxed);
+    INSET_KEYBOARD.store(keyboard, Ordering::Relaxed);
+    if let Some(ctx) = EGUI_CTX.get() {
+        ctx.request_repaint();
+    }
+}
+
+/// (top, bottom, keyboard) insets in pixels.
+pub fn insets_px() -> (f32, f32, f32) {
+    (
+        INSET_TOP.load(Ordering::Relaxed) as f32,
+        INSET_BOTTOM.load(Ordering::Relaxed) as f32,
+        INSET_KEYBOARD.load(Ordering::Relaxed) as f32,
+    )
+}
+
 /// Run `f` with a JNI env and the activity object.
 fn with_activity(f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<()>) {
     let ctx = ndk_context::android_context();
@@ -90,6 +114,32 @@ pub fn set_now_playing(title: &str, artist: &str, playing: bool) {
             "(Ljava/lang/String;Ljava/lang/String;Z)V",
             &[JValue::Object(&*t), JValue::Object(&*a), JValue::Bool(playing as u8)],
         )?;
+        Ok(())
+    });
+}
+
+/// A file the user picked for importing: (name, contents).
+static PICKED: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xdvae_tunebox_MainActivity_nativePickedFile(mut env: JNIEnv, _class: JClass, name: jni::objects::JString, text: jni::objects::JString) {
+    let name: String = env.get_string(&name).map(|s| s.into()).unwrap_or_default();
+    let text: String = env.get_string(&text).map(|s| s.into()).unwrap_or_default();
+    *PICKED.lock().unwrap_or_else(|e| e.into_inner()) = Some((name, text));
+    if let Some(ctx) = EGUI_CTX.get() {
+        ctx.request_repaint();
+    }
+}
+
+/// The file the user picked, once.
+pub fn take_picked_file() -> Option<(String, String)> {
+    PICKED.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// Open the phone's file picker (for a Spotify export).
+pub fn pick_file() {
+    with_activity(|env, act| {
+        env.call_method(act, "pickImportFile", "()V", &[])?;
         Ok(())
     });
 }
@@ -160,6 +210,12 @@ impl eframe::App for Shell {
 /// Where Android starts the app.
 #[unsafe(no_mangle)]
 pub fn android_main(app: AndroidApp) {
+    // The app can run only once per process; Java restarts the process
+    // before this could happen, but never hang on a blank screen.
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        std::process::exit(0);
+    }
     // Settings, liked songs and history go in the app's private storage;
     // downloads in its own Music folder (no storage permission needed).
     if let Some(p) = app.internal_data_path() {

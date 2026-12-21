@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.3.0
+
+**Android**
+- A new phone layout: tab bar (Home, Search, Library, Settings), a mini player, a full-screen player that slides up, action sheets for songs, and settings with switches and pickers. Desktop keeps its own layout.
+- Fixed the app sometimes opening to a blank screen with only the icon (when Android reopened the app in a process that was still running).
+- The layout now stays clear of the status bar, the navigation bar and the keyboard.
+- Import from Spotify on a phone uses the file picker.
+- Back button closes sheets and the player first.
+
+**Playback**
+- Another stream source (YouTube's Meta Quest app) when the others are refused.
+- If no link passes the whole-song check, the best one is still played (it's fetched piece by piece and renewed if it stops), instead of failing.
+- Stream links are used exactly as YouTube gives them, like Mochy Desktop.
+- When a song can't play, the message says why for every source, and Settings shows a playback log.
+
+
 ## v1.2.0
 
 **Android app (beta)**

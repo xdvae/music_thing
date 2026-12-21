@@ -8,7 +8,8 @@
 //!
 //! 1. **visionOS** (the Apple Vision Pro app), with its own visitor id
 //! 2. **iPadOS** (the iPad app), with a YouTube Music visitor id
-//! 3. **Android** (`reel/reel_item_watch`, the NewPipe method)
+//! 3. **Android VR** (the Meta Quest app)
+//! 4. **Android** (`reel/reel_item_watch`, the NewPipe method)
 //!
 //! A link is only used if it serves the whole song (some links stop after the
 //! first megabyte). yt-dlp stays as the last fallback, and is what the
@@ -103,7 +104,27 @@ pub const ANDROID: Client = Client {
     reel: true,
 };
 
-pub const CLIENTS: [&Client; 3] = [&VISION_OS, &IPAD_OS, &ANDROID];
+/// The Meta Quest app: also gets plain links with no extra checks (what
+/// yt-dlp falls back on). Helps when the Apple clients are refused.
+pub const ANDROID_VR: Client = Client {
+    name: "ANDROID_VR",
+    version: "1.65.10",
+    id: "28",
+    user_agent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+    os_name: "Android",
+    os_version: "12L",
+    device_make: Some("Oculus"),
+    device_model: Some("Quest 3"),
+    sdk: Some(32),
+    origin: "https://www.youtube.com",
+    format_version: "2",
+    screen: None,
+    platform: None,
+    own_visitor: true,
+    reel: false,
+};
+
+pub const CLIENTS: [&Client; 4] = [&VISION_OS, &IPAD_OS, &ANDROID_VR, &ANDROID];
 
 fn random_string(n: usize) -> String {
     (0..n).map(|_| ALPHABET[fastrand::usize(..ALPHABET.len())] as char).collect()
@@ -224,7 +245,7 @@ fn player(client: &Client, video_id: &str) -> Result<(Value, String), String> {
     let cpn = random_string(16);
     let v = if client.reel {
         let body = json!({
-            "playerRequest": { "videoId": video_id, "cpn": cpn, "contentCheckOk": true, "racyCheckOk": true },
+            "playerRequest": { "videoId": video_id, "contentCheckOk": true, "racyCheckOk": true },
             "disablePlayerResponse": false
         });
         let ep = format!("reel/reel_item_watch?t={}&id={video_id}&$fields=playerResponse", random_string(12));
@@ -233,7 +254,7 @@ fn player(client: &Client, video_id: &str) -> Result<(Value, String), String> {
     } else {
         client.post(
             "player",
-            json!({ "videoId": video_id, "cpn": cpn, "contentCheckOk": true, "racyCheckOk": true }),
+            json!({ "videoId": video_id, "contentCheckOk": true, "racyCheckOk": true }),
             visitor.as_deref(),
         )?
     };
@@ -251,8 +272,13 @@ fn player(client: &Client, video_id: &str) -> Result<(Value, String), String> {
 
 /// Direct audio link for a song. Tries each client until one gives a link
 /// that serves the whole song. `data_saver` prefers the smallest AAC stream.
+///
+/// If every client's link failed the whole-song check but there was a link,
+/// that link is still returned: the downloader asks in 1 MB pieces and gets a
+/// fresh link if one stops working, so it usually plays anyway.
 pub fn resolve(video_id: &str, data_saver: bool) -> Result<Resolved, String> {
     let mut reasons = Vec::new();
+    let mut partial: Option<Resolved> = None;
     for client in CLIENTS {
         let answer = match player(client, video_id) {
             Err(e) if e.to_lowercase().contains("bot") || e.to_lowercase().contains("login_required") => {
@@ -270,20 +296,29 @@ pub fn resolve(video_id: &str, data_saver: bool) -> Result<Resolved, String> {
             }
         };
         match pick_audio(&v, &cpn, data_saver, client) {
-            Ok(link) => {
-                if serves_whole_song(&link) {
-                    return Ok(link);
+            Ok(link) => match serves_whole_song(&link) {
+                Ok(()) => return Ok(link),
+                Err(why) => {
+                    reasons.push(format!("{}: link check failed ({why})", client.name));
+                    if partial.is_none() {
+                        partial = Some(link);
+                    }
                 }
-                reasons.push(format!("{}: link stops early", client.name));
-            }
+            },
             Err(e) => reasons.push(format!("{}: {e}", client.name)),
         }
     }
-    Err(reasons.into_iter().next().unwrap_or_else(|| "no stream".into()))
+    if let Some(link) = partial {
+        crate::diag::log(&format!("{video_id}: using an unchecked link — {}", reasons.join("; ")));
+        return Ok(link);
+    }
+    let why = if reasons.is_empty() { "no stream".to_string() } else { reasons.join("; ") };
+    crate::diag::log(&format!("{video_id}: no link — {why}"));
+    Err(why)
 }
 
 /// Some links answer 403 past the first megabyte. Ask for the last byte.
-fn serves_whole_song(link: &Resolved) -> bool {
+fn serves_whole_song(link: &Resolved) -> Result<(), String> {
     let byte = match link.size {
         Some(s) if s > 1 => s - 1,
         _ => 2 * 1024 * 1024,
@@ -293,8 +328,9 @@ fn serves_whole_song(link: &Resolved) -> bool {
         req = req.header(k.as_str(), v.as_str());
     }
     match req.config().http_status_as_error(false).build().call() {
-        Ok(r) => r.status().is_success() || (link.size.is_none() && r.status().as_u16() == 416),
-        Err(_) => false,
+        Ok(r) if r.status().is_success() || (link.size.is_none() && r.status().as_u16() == 416) => Ok(()),
+        Ok(r) => Err(format!("HTTP {}", r.status().as_u16())),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -325,11 +361,9 @@ fn pick_audio(player: &Value, cpn: &str, data_saver: bool, client: &Client) -> R
     let pool = if original.is_empty() { &aac } else { &original };
     let f = if data_saver { pool.first() } else { pool.last() }.ok_or("no stream")?;
 
-    let mut url = f.get("url").and_then(Value::as_str).unwrap_or_default().to_string();
-    if !url.contains("cpn=") {
-        url.push_str("&cpn=");
-        url.push_str(cpn);
-    }
+    // used as given (like Mochy Desktop); the cpn isn't added to the link
+    let _ = cpn;
+    let url = f.get("url").and_then(Value::as_str).unwrap_or_default().to_string();
     let size = f
         .get("contentLength")
         .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()));
@@ -369,7 +403,7 @@ mod tests {
             ]}
         });
         let r = pick_audio(&p, "CPN", false, &VISION_OS).unwrap();
-        assert!(r.url.starts_with("https://x/140") && r.url.ends_with("&cpn=CPN"));
+        assert_eq!(r.url, "https://x/140?a=1");
         assert_eq!(r.size, Some(3_400_000));
         assert_eq!(r.loudness_db, Some(-3.5));
         assert!(r.expires > now_unix() + 21000);

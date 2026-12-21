@@ -341,6 +341,7 @@ fn fetch_direct(s: &Arc<Stream>, first: &Resolved) -> Result<(), String> {
                         }
                     }
                 }
+                crate::diag::log(&format!("{}: stream stopped at {} KB via {} — {e}", s.track_id, offset / 1024, link.client));
                 return Err(e);
             }
         }

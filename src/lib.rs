@@ -4,6 +4,7 @@
 #[cfg(target_os = "android")]
 mod android;
 mod art;
+mod diag;
 mod innertube;
 mod lyrics;
 mod net;
@@ -52,7 +53,7 @@ pub fn run() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("tunebox")
             .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([560.0, 440.0])
+            .with_min_inner_size(if std::env::var_os("TUNEBOX_MOBILE").is_some() { [320.0, 480.0] } else { [560.0, 440.0] })
             .with_icon(Arc::new(
                 eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/icon-256.png")).unwrap_or_default(),
             ))
@@ -1227,6 +1228,9 @@ impl App {
     /// the back button.
     #[cfg(target_os = "android")]
     fn sync_platform(&mut self) {
+        if let Some((name, text)) = android::take_picked_file() {
+            self.start_import(spotify::Source::Text { name, text });
+        }
         for cmd in android::take_commands() {
             match cmd {
                 android::Cmd::PlayPause => self.toggle_pause(),

@@ -46,7 +46,7 @@ You need a normal desktop with sound (ALSA or PulseAudio/PipeWire).
 2. If asked, allow your browser to install apps, then tap **Install**. (Play Protect may warn about an unknown app; tap **Install anyway**.)
 3. Allow notifications so the player shows on your lock screen.
 
-Needs Android 8 or newer on a 64-bit phone (almost every phone from the last few years). It's the same app as on desktop: music keeps playing with the screen off, and the notification has previous / play-pause / next. The layout isn't tuned for phones yet. Downloads go to the app's own `Music` folder. New versions install over the old one.
+Needs Android 8 or newer on a 64-bit phone (almost every phone from the last few years). It has its own phone layout (tabs, mini player, full-screen player) with the same features as desktop. Music keeps playing with the screen off, and the notification has previous / play-pause / next. If a song won't play, Settings → Playback log says why. Downloads go to the app's own `Music` folder. New versions install over the old one.
 
 ## Features
 

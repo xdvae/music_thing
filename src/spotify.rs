@@ -86,6 +86,8 @@ pub const REDIRECT_URI: &str = "http://127.0.0.1:5588/callback";
 pub enum Source {
     Link(String),
     File(std::path::PathBuf),
+    /// A file's contents, already read (the phone's file picker hands these over).
+    Text { name: String, text: String },
     Account { client_id: String },
 }
 
@@ -102,6 +104,7 @@ pub fn start(source: Source, repaint: impl Fn() + Send + Sync + 'static) -> Arc<
             Source::File(p) => std::fs::read(&p)
                 .map_err(|e| format!("couldn't open the file: {e}"))
                 .and_then(|b| from_file(&String::from_utf8_lossy(&b), &p.display().to_string())),
+            Source::Text { name, text } => from_file(&text, &name),
             Source::Account { client_id } => {
                 j.lock().phase = Phase::SigningIn;
                 r();

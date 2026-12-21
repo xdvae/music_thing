@@ -8,6 +8,13 @@
 
 No installer is needed: everything it needs is in the folder. On Windows, if you see *"Windows protected your PC"*, click **More info → Run anyway** (the app isn't code-signed).
 
+## What's new in v1.3.0
+
+- **A real phone design for Android**: bottom tabs, mini player, full-screen player, song menus as sheets, proper settings
+- **Android app no longer gets stuck** on a blank screen with the icon
+- **More reliable playback**: an extra stream source, and songs play even when YouTube's link check fails
+- **Playback log** in Settings that shows why a song couldn't play
+
 ## What's new in v1.2.0
 
 - **Android app (beta)**: the full tunebox on your phone. Plays in the background, with a media notification and lock-screen controls. The phone layout will get polished next.
