@@ -15,6 +15,7 @@ export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
 
 # On CI, failures are also printed as annotations (readable without logs).
 report() {
+    set +e +o pipefail
     if [ -n "${GITHUB_ACTIONS:-}" ]; then
         msg=$(grep -E -A16 "$2" "$1" | head -200 | sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g')
         echo "::error::${msg:-$(tail -60 "$1" | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g')}"
