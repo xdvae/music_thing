@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 
-use eframe::egui::{self, Color32, FontId, Pos2, Rect, text::LayoutJob};
+use eframe::egui::{self, Color32, FontId, Rect, text::LayoutJob};
 
 /// How characters are chosen.
 #[derive(Clone, Copy, PartialEq)]
@@ -287,9 +287,74 @@ const BAYER: [[f32; 2]; 4] = [[0.06, 0.56], [0.81, 0.31], [0.19, 0.69], [0.94, 0
 /// `fg` tints the characters (palette mode) and colours generated patterns;
 /// in full-colour mode real covers use their own colours.
 pub fn paint(painter: &egui::Painter, rect: Rect, cover: Option<&Cover>, seed: u64, cols: usize, fg: Color32, font: &egui::FontFamily) {
-    if rect.width() < 4.0 || cols == 0 {
+    paint_scaled(painter, rect, rect, cover, seed, cols, fg, font);
+}
+
+/// Like [`paint`], but laid out for `rest` and drawn scaled into `shown`:
+/// an animated cover keeps one layout (and one font size) instead of
+/// re-rasterising glyphs every frame.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_scaled(painter: &egui::Painter, rest: Rect, shown: Rect, cover: Option<&Cover>, seed: u64, cols: usize, fg: Color32, font: &egui::FontFamily) {
+    if rest.width() < 4.0 || cols == 0 || shown.width() < 1.0 {
         return;
     }
+    let Some((offset, galley)) = layout_cached(painter, rest.size(), cover, seed, cols, fg, font) else { return };
+    let mut shape = egui::Shape::galley(rest.min + offset, galley, fg);
+    if (shown.width() - rest.width()).abs() > 0.01 || shown.min != rest.min {
+        let k = shown.width() / rest.width();
+        shape.transform(egui::emath::TSTransform { scaling: k, translation: shown.min.to_vec2() - rest.min.to_vec2() * k });
+    }
+    painter.with_clip_rect(shown.intersect(painter.clip_rect())).add(shape);
+}
+
+thread_local! {
+    /// Laid-out covers, so a cover that's on screen isn't rebuilt every frame.
+    static CACHE: std::cell::RefCell<(u64, std::collections::HashMap<u64, (egui::Vec2, std::sync::Arc<egui::Galley>, u64)>)> = Default::default();
+}
+
+fn layout_cached(painter: &egui::Painter, size: egui::Vec2, cover: Option<&Cover>, seed: u64, cols: usize, fg: Color32, font: &egui::FontFamily) -> Option<(egui::Vec2, std::sync::Arc<egui::Galley>)> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (size.x.to_bits(), size.y.to_bits(), seed, cols, fg.to_array(), font.to_string()).hash(&mut h);
+    (STYLE.load(Ordering::Relaxed), full_colour(), tone().map(|t| t.map(|c| c.to_array()))).hash(&mut h);
+    match cover {
+        Some(c) => (c as *const Cover as usize, c.rgb.len(), c.avg).hash(&mut h),
+        None => 0u8.hash(&mut h),
+    }
+    let ppp = painter.pixels_per_point();
+    ppp.to_bits().hash(&mut h);
+    let key = h.finish();
+    let hit = CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let frame = c.0;
+        c.1.get_mut(&key).map(|e| {
+            e.2 = frame;
+            (e.0, e.1.clone())
+        })
+    });
+    if hit.is_some() {
+        return hit;
+    }
+    let (offset, galley) = layout(painter, size, cover, seed, cols, fg, font)?;
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.0 += 1;
+        let frame = c.0;
+        if c.1.len() > 120 {
+            // forget the ones not used for a while
+            let cutoff = frame.saturating_sub(60);
+            c.1.retain(|_, e| e.2 >= cutoff);
+            if c.1.len() > 120 {
+                c.1.clear();
+            }
+        }
+        c.1.insert(key, (offset, galley.clone(), frame));
+    });
+    Some((offset, galley))
+}
+
+fn layout(painter: &egui::Painter, size: egui::Vec2, cover: Option<&Cover>, seed: u64, cols: usize, fg: Color32, font: &egui::FontFamily) -> Option<(egui::Vec2, std::sync::Arc<egui::Galley>)> {
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, size);
     let size = snap_size(rect.width() / cols as f32 / 0.6);
     let cell_w = size * 0.6;
     let cell_h = size;
@@ -385,11 +450,8 @@ pub fn paint(painter: &egui::Painter, rect: Rect, cover: Option<&Cover>, seed: u
     flush(&mut job, &mut run, run_col);
 
     let galley = painter.layout_job(job);
-    let pos = Pos2::new(
-        rect.left() + (rect.width() - cols as f32 * cell_w) / 2.0,
-        rect.top() + (rect.height() - rows as f32 * cell_h) / 2.0,
-    );
-    painter.with_clip_rect(rect).galley(pos, galley, fg);
+    let offset = egui::vec2((rect.width() - cols as f32 * cell_w) / 2.0, (rect.height() - rows as f32 * cell_h) / 2.0);
+    Some((offset, galley))
 }
 
 #[cfg(test)]

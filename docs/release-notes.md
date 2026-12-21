@@ -8,6 +8,15 @@
 
 No installer is needed: everything it needs is in the folder. On Windows, if you see *"Windows protected your PC"*, click **More info → Run anyway** (the app isn't code-signed).
 
+## What's new in v1.4.1
+
+- **Seek anywhere, right away**, plus 10-second back / forward buttons
+- **Closing the app works properly**: the music stops, and it opens normally next time
+- **Picks up where you left off** after closing
+- **Lyrics under the player** (scroll down), with a full-screen view you can drag away
+- **Smooth start-up** with no black screen, and smoother animations everywhere
+- **Haptics that work** on every phone, and Braille covers by default
+
 ## What's new in v1.4.0
 
 - **Proper media notification and lock screen** on Android: cover, title, seek bar, previous / play / next
@@ -32,7 +41,7 @@ No installer is needed: everything it needs is in the folder. On Windows, if you
 
 ## Also new since v1.0 (v1.1.0)
 
-- **Faster instant play**, the Mochy Desktop way: visionOS → iPad → Android stream links, checked and streamed in 1 MB pieces
+- **Faster instant play**
 - **Crossfade, skip silence, even volume and an equaliser**
 - **Better lyrics**: word-by-word karaoke from six free sources (BetterLyrics, Unison, LRCLIB, SimpMusic, NetEase, YouTube Music), scrollable, click to jump
 - **Import from Spotify**: playlist links, data exports / CSVs (drop them on the window), or sign in with your own Spotify app for all liked songs

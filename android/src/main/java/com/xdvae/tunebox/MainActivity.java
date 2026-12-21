@@ -39,6 +39,8 @@ public class MainActivity extends NativeActivity {
     static native String nativeState();
     /** Save settings, library and the song position right now. */
     static native void nativeSave();
+    /** Waits up to a second for a vibration to play ("tap", "tick", "strong" or ""). */
+    static native String nativeWaitHaptic();
 
     private static final int PICK_FILE = 7;
 
@@ -101,6 +103,7 @@ public class MainActivity extends NativeActivity {
         }
         PlaybackService.start(this);
         handler.post(poll);
+        startHaptics();
     }
 
     @Override
@@ -134,6 +137,45 @@ public class MainActivity extends NativeActivity {
         }
         PlaybackService.stop(c);
         android.os.Process.killProcess(android.os.Process.myPid());
+    }
+
+    /** Plays the app's vibrations as soon as they're asked for. */
+    private void startHaptics() {
+        final android.os.Vibrator vib;
+        if (Build.VERSION.SDK_INT >= 31) {
+            android.os.VibratorManager vm = getSystemService(android.os.VibratorManager.class);
+            vib = vm == null ? null : vm.getDefaultVibrator();
+        } else {
+            vib = (android.os.Vibrator) getSystemService(VIBRATOR_SERVICE);
+        }
+        if (vib == null || !vib.hasVibrator()) return;
+        Thread t = new Thread(() -> {
+            while (alive) {
+                String k;
+                try {
+                    k = nativeWaitHaptic();
+                } catch (Throwable e) {
+                    return;
+                }
+                if (k == null || k.isEmpty()) continue;
+                try {
+                    android.os.VibrationEffect fx;
+                    if (Build.VERSION.SDK_INT >= 29) {
+                        int id = "strong".equals(k) ? android.os.VibrationEffect.EFFECT_HEAVY_CLICK
+                                : "tick".equals(k) ? android.os.VibrationEffect.EFFECT_TICK
+                                : android.os.VibrationEffect.EFFECT_CLICK;
+                        fx = android.os.VibrationEffect.createPredefined(id);
+                    } else {
+                        long ms = "strong".equals(k) ? 30 : "tick".equals(k) ? 8 : 14;
+                        fx = android.os.VibrationEffect.createOneShot(ms, "strong".equals(k) ? 255 : 160);
+                    }
+                    vib.vibrate(fx);
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "tunebox-haptics");
+        t.setDaemon(true);
+        t.start();
     }
 
     private void handle(String line) {

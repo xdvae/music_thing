@@ -103,11 +103,24 @@ fn kicker_id() -> Id {
     Id::unique("m-kicker")
 }
 
-const INTRO_HOLD: f32 = 0.30;
-const INTRO_FLY: f32 = 0.85;
+const INTRO_HOLD: f32 = 0.22;
+const INTRO_FLY: f32 = 0.9;
+
+thread_local! {
+    /// Seconds into the opening animation, counted in frames actually drawn
+    /// (None before the first frame).
+    static INTRO_T: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Move the opening animation on by one frame. A slow frame (the app still
+/// settling in) only moves it a little, so it's never skipped.
+fn tick_intro(ctx: &egui::Context) {
+    let dt = ctx.input(|i| i.stable_dt).min(1.0 / 45.0);
+    INTRO_T.with(|c| c.set(Some(c.get().map(|t| t + dt).unwrap_or(0.0))));
+}
 
 /// 0..1 through the opening animation (None once it's over).
-fn intro(app: &App) -> Option<f32> {
+fn intro(_app: &App) -> Option<f32> {
     if !motion::motion_on() {
         return None;
     }
@@ -115,7 +128,7 @@ fn intro(app: &App) -> Option<f32> {
     if let Some(v) = std::env::var("TUNEBOX_INTRO_AT").ok().and_then(|v| v.parse::<f32>().ok()) {
         return Some(v);
     }
-    let t = app.started.elapsed().as_secs_f32();
+    let t = INTRO_T.with(|c| c.get()).unwrap_or(0.0);
     let u = (t - INTRO_HOLD) / INTRO_FLY;
     if u >= 1.0 { None } else { Some(u.max(0.0)) }
 }
@@ -189,6 +202,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         motion::LOOKS[app.settings.mobile_theme.min(motion::LOOKS.len() - 1)]
     };
     motion::set_look(look, app.settings.motion);
+    tick_intro(&ctx);
     art::set_tone(if app.settings.theme_covers { look.tone.map(|t| t.1) } else { None });
 
     // Back button: close what's on top first.
@@ -242,7 +256,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     let h = match drag {
         Some(px) => {
             let x = px / full.height();
-            let x = if x < 0.0 { motion::rubber(x * full.height(), full.height() * 0.4) / full.height() } else { x.min(1.0) };
+            let x = x.clamp(0.0, 1.0);
             spring_set(&ctx, np_spring(), x, 0.0);
             x
         }
@@ -359,7 +373,7 @@ fn mini_player(app: &mut App, ui: &mut Ui, r: Rect, screen_h: f32) {
     if resp.dragged() && !app.now_view {
         let ctx = ui.ctx();
         let cur: f32 = ctx.data(|d| d.get_temp::<Option<f32>>(np_drag_id()).flatten()).unwrap_or(screen_h);
-        ctx.data_mut(|d| d.insert_temp(np_drag_id(), Some((cur + resp.drag_delta().y).min(screen_h))));
+        ctx.data_mut(|d| d.insert_temp(np_drag_id(), Some((cur + resp.drag_delta().y).clamp(0.0, screen_h))));
     }
     if resp.drag_stopped() && !app.now_view {
         release_np(app, &ui.ctx().clone(), screen_h, false);
@@ -428,6 +442,18 @@ fn rcover(app: &App, painter: &egui::Painter, rect: Rect, id: &str, url: impl Fn
     painter.rect_filled(rect, CornerRadius::same(radius), bg);
     let cols = if rect.width() < 100.0 { (rect.width() / 4.0) as usize } else { (rect.width() / 6.4) as usize }.clamp(9, 48);
     art::paint(painter, rect.shrink(rect.width() * 0.08), c.as_deref(), art::hash(id), cols, pal.ink, &Fam::Mono.family());
+}
+
+/// A cover laid out for `rest` but drawn in `shown` (animations scale it
+/// instead of laying it out again every frame).
+fn rcover_at(app: &App, painter: &egui::Painter, rest: Rect, shown: Rect, id: &str, url: impl FnOnce() -> String, radius: u8) {
+    let pal = th::palette_for(id);
+    let c = app.art.get(id, url);
+    let bg = cover_bg(app, id, c.as_deref());
+    painter.rect_filled(shown, CornerRadius::same(radius), bg);
+    let cols = if rest.width() < 100.0 { (rest.width() / 4.0) as usize } else { (rest.width() / 6.4) as usize }.clamp(9, 48);
+    let inset = |r: Rect| r.shrink(r.width() * 0.08);
+    art::paint_scaled(painter, inset(rest), inset(shown), c.as_deref(), art::hash(id), cols, pal.ink, &Fam::Mono.family());
 }
 
 fn heart(p: &egui::Painter, c: Pos2, filled: bool, col: Color32) {
@@ -636,7 +662,40 @@ fn play_shuffle(app: &mut App, ui: &mut Ui, tracks: &[Track], id: &str) {
 
 // ---------- pages ----------
 
+/// Grey blocks where Home's content goes, shown under the opening animation
+/// and faded out as the real page fades in.
+fn home_skeleton(ui: &Ui, rect: Rect, alpha: f32) {
+    if alpha <= 0.01 {
+        return;
+    }
+    let p = ui.painter().with_clip_rect(rect);
+    let t = ui.input(|i| i.time) as f32;
+    let a = |i: usize| -> Color32 {
+        let s = 0.5 + 0.5 * (t * 2.6 - i as f32 * 0.4).sin();
+        Color32::from_white_alpha(((10.0 + 10.0 * s) * alpha) as u8)
+    };
+    let x = rect.left() + M;
+    let w = rect.width() - 2.0 * M;
+    let cr = CornerRadius::same(8);
+    p.rect_filled(Rect::from_min_size(pos2(x, rect.top() + 46.0), vec2(w * 0.6, 30.0)), cr, a(0));
+    let cw = (w - 10.0) / 2.0;
+    for i in 0..6 {
+        let r = Rect::from_min_size(pos2(x + (i % 2) as f32 * (cw + 10.0), rect.top() + 92.0 + (i / 2) as f32 * 66.0), vec2(cw, 56.0));
+        p.rect_filled(r, cr, a(i + 1));
+    }
+    p.rect_filled(Rect::from_min_size(pos2(x, rect.top() + 306.0), vec2(w, 190.0)), CornerRadius::same(16), a(7));
+    p.rect_filled(Rect::from_min_size(pos2(x, rect.top() + 520.0), vec2(w * 0.45, 22.0)), cr, a(8));
+    for i in 0..4 {
+        p.rect_filled(Rect::from_min_size(pos2(x, rect.top() + 556.0 + i as f32 * 62.0), vec2(48.0, 48.0)), cr, a(9 + i));
+        p.rect_filled(Rect::from_min_size(pos2(x + 60.0, rect.top() + 566.0 + i as f32 * 62.0), vec2(w * 0.5, 12.0)), CornerRadius::same(5), a(9 + i));
+    }
+    ui.ctx().request_repaint();
+}
+
 fn page(app: &mut App, ui: &mut Ui, rect: Rect) {
+    if let Some(u) = intro(app) {
+        home_skeleton(ui, rect, 1.0 - ((u - 0.45) / 0.45).clamp(0.0, 1.0));
+    }
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
     child.set_clip_rect(rect);
     let ui = &mut child;
@@ -651,7 +710,7 @@ fn page(app: &mut App, ui: &mut Ui, rect: Rect) {
         v => format!("m-{:?}", nav_of(v)),
     };
     page_fade(app, ui, &salt);
-    egui::ScrollArea::vertical().id_salt(salt).auto_shrink(false).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt(salt).auto_shrink(false).scroll_source(if app.now_view { egui::scroll_area::ScrollSource::NONE } else { egui::scroll_area::ScrollSource::ALL }).show(ui, |ui| {
         match app.view.clone() {
             View::Home => home_m(app, ui),
             View::Album(a) => album_m(app, ui, a),
@@ -685,7 +744,7 @@ fn page_fade(app: &App, ui: &mut Ui, key: &str) {
     };
     let mut k = if since < 0.0 || !motion::motion_on() { 1.0 } else { ((now - since) as f32 / 0.26).clamp(0.0, 1.0) };
     if let Some(u) = intro(app) {
-        k = k.min(((u - 0.35) / 0.55).clamp(0.0, 1.0));
+        k = k.min(((u - 0.45) / 0.5).clamp(0.0, 1.0));
     }
     if k < 1.0 {
         let e = ease(k);
@@ -890,8 +949,9 @@ fn chart_card(app: &mut App, ui: &mut Ui, c: &crate::charts::Chart, ci: usize) {
         }
         let rank_col = if i < 3 { accent() } else { lk().muted };
         text(&p, pos2(row.left() + 22.0, row.center().y), Align2::CENTER_CENTER, &(i + 1).to_string(), f(if i < 3 { 20.0 } else { 17.0 }, Fam::Display), rank_col, -0.5, None);
-        let cov = motion::pressed_rect(Rect::from_min_size(pos2(row.left() + 44.0, row.top() + 7.0), vec2(48.0, 48.0)), k);
-        rcover(app, &p, cov, &t.id, || t.cover_url(), 8);
+        let cov0 = Rect::from_min_size(pos2(row.left() + 44.0, row.top() + 7.0), vec2(48.0, 48.0));
+        let cov = motion::pressed_rect(cov0, k);
+        rcover_at(app, &p, cov0, cov, &t.id, || t.cover_url(), 8);
         let tx = cov.right() + 12.0;
         let tw = row.right() - 12.0 - tx;
         let playing = app.now.as_ref().is_some_and(|n| n.id == t.id);
@@ -1049,7 +1109,7 @@ fn search_page_m(app: &mut App, ui: &mut Ui, s: SearchView) {
     let mut body = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(fr.left(), fr.bottom()), ui.max_rect().max)).layout(egui::Layout::top_down(egui::Align::Min)));
     let ui = &mut body;
     let salt = if typing { "m-sugg".to_string() } else { format!("m-search-{}-{:?}", s.query, s.tab == SearchTab::Songs) };
-    egui::ScrollArea::vertical().id_salt(salt).auto_shrink(false).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt(salt).auto_shrink(false).scroll_source(if app.now_view { egui::scroll_area::ScrollSource::NONE } else { egui::scroll_area::ScrollSource::ALL }).show(ui, |ui| {
         if typing || (app.suggest.open && s.query != app.query.trim()) {
             suggestions_m(app, ui);
         } else if s.query.is_empty() {
@@ -1316,17 +1376,233 @@ fn release_np(app: &mut App, ctx: &egui::Context, screen_h: f32, was_open: bool)
     spring_set(ctx, np_spring(), x.clamp(-0.2, 1.0), v.clamp(-8.0, 8.0));
 }
 
-/// The line being sung now and the next one (synced lyrics only).
-fn lyric_lines(app: &App, id: &str) -> Option<(String, String)> {
-    use crate::lyrics::Lyrics;
-    let Some(LyricsState::Done(Lyrics::Synced { lines, .. })) = app.lyrics.get(id) else { return None };
-    let now = app.position() + Duration::from_millis(120);
-    let cur = lines.iter().rposition(|l| l.start <= now);
-    let pick = |i: usize| lines.get(i).map(|l| if l.text.trim().is_empty() { "♪".to_string() } else { l.text.trim().to_string() });
-    match cur {
-        Some(c) => Some((pick(c).unwrap_or_default(), pick(c + 1).unwrap_or_default())),
-        None => Some(("♪".into(), pick(0).unwrap_or_default())),
+/// A heart drawn as a shape (so it can grow and shrink smoothly).
+fn heart_v(p: &egui::Painter, c: Pos2, size: f32, filled: bool, col: Color32) {
+    let n = 40;
+    let k = size / 34.0;
+    let pts: Vec<Pos2> = (0..n)
+        .map(|i| {
+            let t = i as f32 / n as f32 * std::f32::consts::TAU;
+            let x = 16.0 * t.sin().powi(3);
+            let y = 13.0 * t.cos() - 5.0 * (2.0 * t).cos() - 2.0 * (3.0 * t).cos() - (4.0 * t).cos();
+            c + vec2(x * k, -(y + 2.0) * k)
+        })
+        .collect();
+    if filled {
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(c + vec2(0.0, -1.0 * k), col);
+        for q in &pts {
+            mesh.colored_vertex(*q, col);
+        }
+        for i in 0..n {
+            mesh.add_triangle(0, 1 + i as u32, 1 + ((i + 1) % n) as u32);
+        }
+        p.add(Shape::mesh(mesh));
     }
+    p.add(Shape::closed_line(pts, Stroke::new(1.8, col)));
+}
+
+/// "Jump 10 seconds" button: a round arrow with 10 in it.
+fn icon_jump(p: &egui::Painter, c: Pos2, r: f32, forward: bool, col: Color32) {
+    let dir = if forward { 1.0 } else { -1.0 };
+    // an arc from the top round to the side, with an arrow head at the top
+    let a0 = -std::f32::consts::FRAC_PI_2 + dir * 0.45;
+    let pts: Vec<Pos2> = (0..=24)
+        .map(|i| {
+            let a = a0 + dir * (i as f32 / 24.0) * 5.2;
+            c + vec2(a.cos(), a.sin()) * r
+        })
+        .collect();
+    p.add(Shape::line(pts, Stroke::new(1.8, col)));
+    let tip = c + vec2(a0.cos(), a0.sin()) * r;
+    let back = vec2(-dir, 0.0) * 5.0;
+    p.add(Shape::line(vec![tip + back + vec2(0.0, -4.0), tip, tip + back + vec2(0.0, 4.0)], Stroke::new(1.8, col)));
+    text(p, c + vec2(0.0, 0.5), Align2::CENTER_CENTER, "10", f(10.5, Fam::MonoMed), col, 0.0, None);
+}
+
+/// The phone's control row: −10 s, previous, play, next, +10 s.
+fn m_controls(app: &mut App, ui: &Ui, p: &egui::Painter, cx: f32, cy: f32, width: f32) {
+    let play_d = 72.0;
+    let step = (width / 2.0 - play_d / 2.0) / 2.0;
+    let ctx = ui.ctx().clone();
+    let items: [(f32, &str); 5] = [(-2.0, "back10"), (-1.0, "prev"), (0.0, "play"), (1.0, "next"), (2.0, "fwd10")];
+    for (k, what) in items {
+        let c = pos2(cx + k * step + if k < 0.0 { 6.0 } else if k > 0.0 { -6.0 } else { 0.0 }, cy);
+        let d = if what == "play" { play_d } else { 54.0 };
+        let resp = click(ui, Rect::from_center_size(c, vec2(d, d)), ("m-ctl", what));
+        let press = motion::press(ui, &resp);
+        let col = lk().text.gamma_multiply(if what == "play" { 1.0 } else { 0.92 });
+        match what {
+            "play" => {
+                let rad = play_d / 2.0 * (1.0 - 0.06 * press);
+                p.circle_filled(c, rad, lk().text);
+                let fg = lk().bg.lerp_to_gamma(Color32::BLACK, 0.4);
+                let paused = app.is_paused() || app.state != State::Playing;
+                if app.state == State::Loading || app.resuming.is_some() {
+                    // a small spinning arc
+                    let t = ctx.input(|i| i.time) as f32 * 5.0;
+                    let pts: Vec<Pos2> = (0..=16).map(|i| {
+                        let a = t + i as f32 / 16.0 * 4.2;
+                        c + vec2(a.cos(), a.sin()) * 13.0
+                    }).collect();
+                    p.add(Shape::line(pts, Stroke::new(3.0, fg)));
+                    ctx.request_repaint();
+                } else if paused {
+                    icon_play(p, c + vec2(3.0, 0.0), 24.0 * (1.0 - 0.06 * press), fg);
+                } else {
+                    icon_pause(p, c, 22.0 * (1.0 - 0.06 * press), fg);
+                }
+            }
+            "prev" | "next" => icon_skip(p, c, 22.0 * (1.0 - 0.1 * press), col, what == "next"),
+            _ => {
+                if press > 0.01 {
+                    p.circle_filled(c, 24.0, Color32::from_white_alpha((press * 22.0) as u8));
+                }
+                icon_jump(p, c, 14.0, what == "fwd10", col);
+            }
+        }
+        if resp.clicked() {
+            buzz(app, "tap");
+            match what {
+                "back10" => app.seek_by(-10.0),
+                "fwd10" => app.seek_by(10.0),
+                "prev" => app.prev(),
+                "next" => app.next(),
+                _ => app.toggle_pause(),
+            }
+        }
+    }
+}
+
+/// Open the full-screen panel on a tab.
+fn open_panel(app: &mut App, ctx: &egui::Context, tab: NpTab, t: &Track) {
+    app.np_tab = tab;
+    match tab {
+        NpTab::Lyrics => {
+            app.lyrics_scrolled = None;
+            app.ensure_lyrics();
+        }
+        NpTab::Similar => app.load_similar(t),
+        NpTab::Queue => {}
+    }
+    ctx.data_mut(|d| d.insert_temp(panel_id(), true));
+}
+
+/// The lyrics card under the player (like Spotify's): a few lines around
+/// the one being sung, in the song's colour. Returns its height.
+fn lyrics_card(app: &mut App, ui: &Ui, p: &egui::Painter, x: f32, y: f32, w: f32, tint: Color32, t: &Track) -> f32 {
+    use crate::lyrics::Lyrics;
+    app.ensure_lyrics();
+    let has = matches!(app.lyrics.get(&t.id), Some(LyricsState::Done(Lyrics::Synced { .. } | Lyrics::Plain { .. })));
+    let h = if has { 360.0 } else { 118.0 };
+    let r = Rect::from_min_size(pos2(x, y), vec2(w, h));
+    let card = tint.lerp_to_gamma(Color32::BLACK, 0.25);
+    let resp = click(ui, r, "m-lyr-card");
+    let press = motion::press(ui, &resp);
+    let rr = motion::pressed_rect(r, press * 0.5);
+    p.rect_filled(rr, CornerRadius::same(20), card);
+    text(p, rr.min + vec2(20.0, 20.0), Align2::LEFT_TOP, "Lyrics", f(17.0, Fam::Medium), Color32::WHITE, 0.0, None);
+    // expand button
+    let ex = Rect::from_center_size(pos2(rr.right() - 34.0, rr.top() + 31.0), vec2(56.0, 30.0));
+    let exr = click(ui, ex, "m-lyr-expand");
+    p.rect_filled(ex, CornerRadius::same(15), Color32::from_black_alpha(60));
+    text(p, ex.center(), Align2::CENTER_CENTER, "⤢", f(15.0, Fam::Body), Color32::WHITE, 0.0, None);
+    if resp.clicked() || exr.clicked() {
+        buzz(app, "tap");
+        open_panel(app, &ui.ctx().clone(), NpTab::Lyrics, t);
+    }
+    let body = Rect::from_min_max(rr.min + vec2(20.0, 60.0), rr.max - vec2(20.0, 18.0));
+    let pc = p.with_clip_rect(body.intersect(p.clip_rect()));
+    let state = app.lyrics.get(&t.id);
+    let msg = |m: &str| {
+        text(&pc, body.min + vec2(0.0, 6.0), Align2::LEFT_TOP, m, f(18.0, Fam::Medium), Color32::from_white_alpha(170), 0.0, Some(body.width()));
+    };
+    match state {
+        None | Some(LyricsState::Loading) => msg("Looking for lyrics…"),
+        Some(LyricsState::Done(Lyrics::None)) => msg("No lyrics for this one."),
+        Some(LyricsState::Done(Lyrics::Plain { lines, .. })) => {
+            let mut yy = body.top();
+            for l in lines.iter().take(12) {
+                let g = th::layout_wrap(&pc, l, f(19.0, Fam::Medium), Color32::WHITE, 0.0, body.width(), 2, None);
+                let gh = g.size().y;
+                pc.galley(pos2(body.left(), yy), g, Color32::WHITE);
+                yy += gh + 8.0;
+            }
+        }
+        Some(LyricsState::Done(Lyrics::Synced { lines, .. })) => {
+            let now = app.position() + Duration::from_millis(120);
+            let cur = lines.iter().rposition(|l| l.start <= now);
+            // keep the line being sung in the upper third, sliding smoothly
+            let first = cur.unwrap_or(0).saturating_sub(1);
+            let mut yy = body.top();
+            let mut cur_y = None;
+            let mut galleys = Vec::new();
+            for (k, l) in lines.iter().enumerate().skip(first.saturating_sub(2)).take(14) {
+                let txt = if l.text.trim().is_empty() { "♪" } else { l.text.trim() };
+                let sung = cur.is_some_and(|c| k < c);
+                let col = if Some(k) == cur { Color32::WHITE } else if sung { Color32::from_white_alpha(150) } else { Color32::from_black_alpha(170) };
+                let g = th::layout_wrap(&pc, txt, f(21.0, Fam::Display), col, -0.3, body.width(), 3, Some(25.0));
+                if k == first {
+                    cur_y = Some(yy);
+                }
+                let gh = g.size().y;
+                galleys.push((yy, g, col));
+                yy += gh + 10.0;
+            }
+            let target = cur_y.map(|y| y - body.top()).unwrap_or(0.0);
+            let off = spring(ui.ctx(), Id::unique(("m-lyr-off", &t.id)), target, 0.55, 1.0);
+            for (gy, g, col) in galleys {
+                pc.galley(pos2(body.left(), gy - off), g, col);
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(120));
+        }
+    }
+    h
+}
+
+/// A small card with a few songs (up next / more like this). Returns its height.
+fn list_card(app: &mut App, ui: &Ui, p: &egui::Painter, x: f32, y: f32, w: f32, title_s: &str, tracks: &[Track], empty: &str, tab: NpTab, t: &Track, queue_start: Option<usize>) -> f32 {
+    let n = tracks.len().min(4);
+    let row = 60.0;
+    let h = 64.0 + if n == 0 { 40.0 } else { n as f32 * row } + 12.0;
+    let r = Rect::from_min_size(pos2(x, y), vec2(w, h));
+    p.rect_filled(r, CornerRadius::same(20), Color32::from_white_alpha(14));
+    text(p, r.min + vec2(20.0, 22.0), Align2::LEFT_TOP, title_s, f(17.0, Fam::Medium), lk().text, 0.0, None);
+    let all = Rect::from_min_size(pos2(r.right() - 96.0, r.top() + 12.0), vec2(84.0, 40.0));
+    if click(ui, all, ("m-card-all", title_s)).clicked() {
+        buzz(app, "tap");
+        open_panel(app, &ui.ctx().clone(), tab, t);
+    }
+    text(p, pos2(all.right() - 8.0, all.center().y), Align2::RIGHT_CENTER, "See all", f(13.5, Fam::Medium), lk().muted, 0.0, None);
+    if n == 0 {
+        text(p, r.min + vec2(20.0, 62.0), Align2::LEFT_TOP, empty, f(14.0, Fam::Body), lk().muted, 0.0, Some(w - 40.0));
+    }
+    for (k, tr) in tracks.iter().take(n).enumerate() {
+        let rr = Rect::from_min_size(pos2(r.left() + 8.0, r.top() + 62.0 + k as f32 * row), vec2(w - 16.0, row));
+        let resp = click(ui, rr, ("m-card-row", title_s, k));
+        let press = motion::press(ui, &resp);
+        if press > 0.01 {
+            p.rect_filled(rr, CornerRadius::same(12), Color32::from_white_alpha((press * 14.0) as u8));
+        }
+        let cv = Rect::from_min_size(pos2(rr.left() + 12.0, rr.top() + 8.0), vec2(44.0, 44.0));
+        rcover(app, p, cv, &tr.id, || tr.cover_url(), 8);
+        let tx = cv.right() + 12.0;
+        let tw = rr.right() - 12.0 - tx;
+        text(p, pos2(tx, rr.center().y - 1.0), Align2::LEFT_BOTTOM, &tr.title, f(14.5, Fam::Medium), lk().text, 0.0, Some(tw));
+        text(p, pos2(tx, rr.center().y + 3.0), Align2::LEFT_TOP, &tr.artist, f(12.5, Fam::Body), lk().muted, 0.0, Some(tw));
+        if resp.clicked() {
+            buzz(app, "tap");
+            match queue_start {
+                Some(s0) => app.play_at(app.queue.clone(), s0 + k),
+                None => app.play_at(tracks.to_vec(), k),
+            }
+        }
+        if resp.long_touched() {
+            buzz(app, "strong");
+            open_sheet(ui, Sheet { track: tr.clone(), idx: queue_start.map(|s0| s0 + k).unwrap_or(k), kind: if queue_start.is_some() { 2 } else { 0 } });
+        }
+    }
+    h
 }
 
 fn now_playing_m(app: &mut App, ui: &mut Ui, r: Rect, top: f32, bottom: f32, h: f32, screen_h: f32) {
@@ -1341,70 +1617,145 @@ fn now_playing_m(app: &mut App, ui: &mut Ui, r: Rect, top: f32, bottom: f32, h: 
         (Some(c), None) if art::full_colour() => c.tile_colour(),
         _ => pal.bg,
     };
-    // background: the song's colours drifting over the page colour; the
-    // top corners round off as the player is pulled down
+    // background: the song's colour drifting over the page colour; the top
+    // corners round off as the player is pulled down
     let corner = (h.max(0.0) * 260.0).clamp(0.0, 28.0) as u8;
     let bg = lk().bg;
     p.rect_filled(full, CornerRadius { nw: corner, ne: corner, sw: 0, se: 0 }, bg);
     {
         let p2 = p.with_clip_rect(full.shrink2(vec2(0.0, corner as f32 * 0.3)).intersect(ui.clip_rect()));
-        let mid = full.top() + full.height() * 0.62;
-        motion::vgradient(&p2, Rect::from_min_max(full.min + vec2(0.0, corner as f32), pos2(full.right(), mid)), tint.lerp_to_gamma(bg, 0.3), bg);
-        // the cover's own colour, lighter and darker (no made-up hues)
+        motion::vgradient(&p2, Rect::from_min_max(full.min + vec2(0.0, corner as f32), pos2(full.right(), full.top() + full.height() * 0.7)), tint.lerp_to_gamma(bg, 0.3), bg);
         let colours = [tint, tint.lerp_to_gamma(Color32::WHITE, 0.25), tint.lerp_to_gamma(Color32::BLACK, 0.3)];
         motion::ambient(&ctx, &p2, full, colours, 0.9);
     }
-    // grabber
     if corner > 0 {
         p.rect_filled(Rect::from_center_size(pos2(full.center().x, full.top() + 8.0), vec2(38.0, 4.0)), CornerRadius::same(2), Color32::from_white_alpha(70));
     }
 
-    // Drag anywhere (made first, so the buttons sit on top of it):
-    // down closes the player, sideways on the cover changes the song.
-    let sresp = ui.interact(full, ui.scope_id().with("m-np-swipe"), Sense::drag());
+    // ---- scrolling + dragging ----
+    // One drag does three things: down at the top closes the player,
+    // up/down scrolls to the lyrics and songs below, sideways on the cover
+    // changes the song. Letting go keeps the finger's speed.
+    let scroll_id = Id::unique("m-np-scroll");
+    let vel_id = Id::unique("m-np-scroll-v");
+    let max_id = Id::unique("m-np-scroll-max");
     let axis_id = Id::unique("m-np-axis");
     let hdrag_id = Id::unique("m-np-hdrag");
+    let max_scroll: f32 = ctx.data(|d| d.get_temp(max_id)).unwrap_or(0.0);
+    let mut sc: f32 = ctx.data(|d| d.get_temp(scroll_id)).unwrap_or(0.0);
+    let mut sv: f32 = ctx.data(|d| d.get_temp(vel_id)).unwrap_or(0.0);
+    let cov_zone: Rect = ctx.data(|d| d.get_temp(Id::unique("m-np-covzone"))).unwrap_or(Rect::NOTHING);
+    let sresp = ui.interact(full, ui.scope_id().with("m-np-swipe"), Sense::drag());
     if sresp.drag_started() {
         ctx.data_mut(|d| d.insert_temp::<u8>(axis_id, 0));
+        sv = 0.0;
     }
+    let mut dragging_v = false;
     if sresp.dragged() {
         let d = sresp.drag_delta();
         let mut axis: u8 = ctx.data(|dd| dd.get_temp(axis_id)).unwrap_or(0);
         if axis == 0 {
-            let tot = ctx.input(|i| i.pointer.press_origin().zip(i.pointer.latest_pos()).map(|(a, b)| b - a)).unwrap_or(d);
+            let (tot, origin) = ctx.input(|i| (i.pointer.press_origin().zip(i.pointer.latest_pos()).map(|(a, b)| b - a).unwrap_or(d), i.pointer.press_origin()));
             if tot.length() > 8.0 {
-                axis = if tot.x.abs() > tot.y.abs() * 1.2 { 2 } else { 1 };
+                let on_cover = origin.is_some_and(|o| cov_zone.contains(o));
+                axis = if on_cover && tot.x.abs() > tot.y.abs() * 1.2 {
+                    2
+                } else if sc <= 0.5 && tot.y > 0.0 {
+                    1 // pull down at the top: close
+                } else {
+                    3 // scroll
+                };
                 ctx.data_mut(|dd| dd.insert_temp(axis_id, axis));
             }
         }
-        if axis == 1 {
-            let cur: f32 = ctx.data(|dd| dd.get_temp::<Option<f32>>(np_drag_id()).flatten()).unwrap_or(h * screen_h);
-            ctx.data_mut(|dd| dd.insert_temp(np_drag_id(), Some(cur + d.y)));
-        } else if axis == 2 {
-            let cur = spring(&ctx, hdrag_id, 0.0, 0.3, 0.8);
-            spring_set(&ctx, hdrag_id, cur + d.x, 0.0);
+        match axis {
+            1 => {
+                let cur: f32 = ctx.data(|dd| dd.get_temp::<Option<f32>>(np_drag_id()).flatten()).unwrap_or(h * screen_h);
+                ctx.data_mut(|dd| dd.insert_temp(np_drag_id(), Some((cur + d.y).max(0.0))));
+            }
+            2 => {
+                let cur = spring(&ctx, hdrag_id, 0.0, 0.3, 0.8);
+                spring_set(&ctx, hdrag_id, cur + d.x, 0.0);
+            }
+            3 => {
+                dragging_v = true;
+                // past the ends it gets heavier
+                let resist = if sc < 0.0 || sc > max_scroll { 0.4 } else { 1.0 };
+                sc -= d.y * resist;
+            }
+            _ => {}
         }
     }
     if sresp.drag_stopped() {
         let axis: u8 = ctx.data(|dd| dd.get_temp(axis_id)).unwrap_or(0);
-        if axis == 1 {
-            release_np(app, &ctx, screen_h, true);
-        } else if axis == 2 {
-            let off = spring(&ctx, hdrag_id, 0.0, 0.3, 0.8);
-            let v = ctx.input(|i| i.pointer.velocity().x);
-            if off < -90.0 || v < -700.0 {
-                buzz(app, "tick");
-                app.next();
-                spring_set(&ctx, hdrag_id, full.width() * 0.6, v);
-            } else if off > 90.0 || v > 700.0 {
-                buzz(app, "tick");
-                app.prev();
-                spring_set(&ctx, hdrag_id, -full.width() * 0.6, v);
-            } else {
-                spring_set(&ctx, hdrag_id, off, v);
+        match axis {
+            1 => release_np(app, &ctx, screen_h, true),
+            2 => {
+                let off = spring(&ctx, hdrag_id, 0.0, 0.3, 0.8);
+                let v = ctx.input(|i| i.pointer.velocity().x);
+                if off < -90.0 || v < -700.0 {
+                    buzz(app, "tick");
+                    app.next();
+                    spring_set(&ctx, hdrag_id, full.width() * 0.6, v);
+                } else if off > 90.0 || v > 700.0 {
+                    buzz(app, "tick");
+                    app.prev();
+                    spring_set(&ctx, hdrag_id, -full.width() * 0.6, v);
+                } else {
+                    spring_set(&ctx, hdrag_id, off, v);
+                }
+            }
+            3 => sv = -ctx.input(|i| i.pointer.velocity().y).clamp(-6000.0, 6000.0),
+            _ => {}
+        }
+    }
+    // mouse wheel (desktop testing)
+    if sresp.hovered() || ui.rect_contains_pointer(full) {
+        let wheel = ctx.input(|i| i.smooth_scroll_delta.y);
+        if wheel != 0.0 {
+            sc -= wheel;
+        }
+    }
+    if !dragging_v {
+        let dt = ctx.input(|i| i.stable_dt).min(1.0 / 20.0);
+        // momentum: slows down like iOS lists
+        if sv.abs() > 4.0 {
+            sc += sv * dt;
+            sv *= (-2.6 * dt).exp();
+            if sc < 0.0 || sc > max_scroll {
+                sv *= (-18.0 * dt).exp();
+            }
+            ctx.request_repaint();
+        } else {
+            sv = 0.0;
+        }
+        // bounce back from past the ends
+        let edge = if sc < 0.0 { Some(0.0) } else if sc > max_scroll { Some(max_scroll) } else { None };
+        if let Some(e) = edge {
+            if sv.abs() < 300.0 {
+                sc = e + (sc - e) * (-14.0 * dt).exp();
+                if (sc - e).abs() < 0.5 {
+                    sc = e;
+                }
+                sv = 0.0;
+                ctx.request_repaint();
             }
         }
     }
+    // a new song starts at the top
+    let song_id = Id::unique("m-np-song");
+    if ctx.data(|d| d.get_temp::<String>(song_id)).as_deref() != Some(&t.id) {
+        ctx.data_mut(|d| d.insert_temp(song_id, t.id.clone()));
+        if h > 0.5 {
+            sc = 0.0;
+            sv = 0.0;
+        }
+    }
+    ctx.data_mut(|d| {
+        d.insert_temp(scroll_id, sc);
+        d.insert_temp(vel_id, sv);
+    });
+    let dy = -sc;
     let hoff = spring(&ctx, hdrag_id, 0.0, 0.38, 0.82);
 
     let w = full.width();
@@ -1412,7 +1763,7 @@ fn now_playing_m(app: &mut App, ui: &mut Ui, r: Rect, top: f32, bottom: f32, h: 
     let inner = w - 48.0;
 
     // top row: close, label, more
-    let ty = full.top() + top + 30.0;
+    let ty = full.top() + top + 30.0 + dy;
     let close = Rect::from_center_size(pos2(full.left() + 30.0, ty), vec2(48.0, 48.0));
     let cresp = click(ui, close, "m-np-close");
     chevron(&p, close.center(), 18.0, "down", lk().text);
@@ -1430,49 +1781,37 @@ fn now_playing_m(app: &mut App, ui: &mut Ui, r: Rect, top: f32, bottom: f32, h: 
         open_sheet(ui, Sheet { track: t.clone(), idx: app.queue_pos, kind: 0 });
     }
 
-    // everything below fits the height that's left
-    let avail_h = full.height() - top - bottom;
-    let below = 300.0; // title, seek bar, controls, the row of tabs
-    let side = inner.min(avail_h - 90.0 - below).max(140.0);
-    // on tall screens, spread the spare room above and below the cover;
-    // with enough of it, show the lyrics as they're sung
-    let mut spare = (full.bottom() - bottom - 24.0 - (ty + 40.0) - (side + 290.0)).max(0.0);
-    let card_h = 78.0;
-    let need = card_h + 30.0;
-    let mut side = side;
-    if spare < need && side - (need - spare) >= inner * 0.74 {
-        // a slightly smaller cover makes room for the lyrics card
-        side -= need - spare;
-        spare = need;
-    }
-    let show_card = spare >= need;
-    if show_card {
-        spare -= card_h + 16.0;
-        app.ensure_lyrics();
-    }
-    let cov = Rect::from_center_size(pos2(full.center().x, ty + 40.0 + spare * 0.4 + side / 2.0), vec2(side, side));
+    // The first screen: cover, title, seek bar, controls, with the top of
+    // the lyrics card peeking out at the bottom.
+    let peek = 74.0;
+    let fold = full.top() + full.height() - bottom; // bottom of the first screen
+    let below = 26.0 + 58.0 + 22.0 + 16.0 + 40.0 + 72.0 + 26.0 + 44.0; // title … shuffle row
+    let side = inner.min(fold - (ty + 40.0 - dy) - below - peek - 24.0).max(140.0);
+    let spare = (fold - peek - 24.0 - (ty - dy + 40.0) - side - below).max(0.0);
+    let cov = Rect::from_center_size(pos2(full.center().x, ty + 40.0 + spare * 0.45 + side / 2.0), vec2(side, side));
+    ctx.data_mut(|d| d.insert_temp(Id::unique("m-np-covzone"), cov.expand(10.0)));
 
-    // the cover flies between the mini player and here
+    // the cover flies between the mini player and here; it grows when
+    // playing and shrinks a little when paused; it follows a sideways swipe
     let rest = cov.translate(vec2(0.0, -h * screen_h));
     let mini: Option<Rect> = ctx.data(|d| d.get_temp(mini_cov_id()));
     let (hero, radius) = match mini {
-        Some(m) if h > 0.002 => (motion::lerp_rect(m, rest, (1.0 - h).min(1.05)), 8.0 + 6.0 * (1.0 - h).clamp(0.0, 1.0)),
+        Some(m) if h > 0.002 => (motion::lerp_rect(m, rest, (1.0 - h).clamp(0.0, 1.0)), 8.0 + 6.0 * (1.0 - h).clamp(0.0, 1.0)),
         _ => (cov, 14.0),
     };
-    // playing grows the cover, paused shrinks it (like Apple Music)
     let paused = app.is_paused() || app.state != State::Playing;
     let grow = spring(&ctx, Id::unique("m-np-grow"), if paused { 0.86 } else { 1.0 }, 0.5, 0.72);
     let hero = Rect::from_center_size(hero.center() + vec2(hoff, 0.0), hero.size() * grow);
     let fade_side = (1.0 - hoff.abs() / (w * 0.7)).clamp(0.2, 1.0);
     p.rect_filled(hero.translate(vec2(0.0, 10.0)).expand(4.0), CornerRadius::same(18), Color32::from_black_alpha((90.0 * grow * fade_side) as u8));
-    rcover(app, &p, hero, &t.id, || t.cover_url(), radius as u8);
+    rcover_at(app, &p, cov, hero, &t.id, || t.cover_url(), radius as u8);
     if fade_side < 1.0 {
         p.rect_filled(hero, CornerRadius::same(radius as u8), bg.gamma_multiply(1.0 - fade_side));
     }
 
     // title + like
-    let mut y = cov.bottom() + 26.0 + spare * 0.15;
-    let like_c = pos2(x0 + inner - 18.0, y + 14.0);
+    let mut y = cov.bottom() + 26.0 + spare * 0.2;
+    let like_c = pos2(x0 + inner - 16.0, y + 14.0);
     let tg = th::layout_wrap(&p, &t.title, f(24.0, Fam::Display), lk().text, -0.6, inner - 50.0, 2, Some(26.0));
     let th_ = tg.size().y;
     p.galley(pos2(x0, y), tg, lk().text);
@@ -1487,7 +1826,7 @@ fn now_playing_m(app: &mut App, ui: &mut Ui, r: Rect, top: f32, bottom: f32, h: 
     let liked = app.lib.is_liked(&t.id);
     let lresp = click(ui, Rect::from_center_size(like_c, vec2(48.0, 48.0)), "m-np-like");
     let pop = spring(&ctx, Id::unique("m-np-like-pop"), if lresp.is_pointer_button_down_on() { 0.8 } else { 1.0 }, 0.3, 0.5);
-    text(&p, like_c, Align2::CENTER_CENTER, if liked { "♥" } else { "♡" }, f(26.0 * pop, Fam::Body), if liked { song_accent(app) } else { lk().text }, 0.0, None);
+    heart_v(&p, like_c, 26.0 * pop, liked, if liked { song_accent(app) } else { lk().text });
     if lresp.clicked() {
         buzz(app, if liked { "tap" } else { "strong" });
         spring_set(&ctx, Id::unique("m-np-like-pop"), 1.35, 0.0);
@@ -1502,88 +1841,69 @@ fn now_playing_m(app: &mut App, ui: &mut Ui, r: Rect, top: f32, bottom: f32, h: 
     text(&p, pos2(x0, y), Align2::LEFT_TOP, &fmt_clock(pos), f(11.5, Fam::Mono), lk().muted, 0.0, None);
     let dur = app.duration.map(|d| fmt_clock(d.as_secs())).unwrap_or_else(|| "-:--".into());
     text(&p, pos2(x0 + inner, y), Align2::RIGHT_TOP, &dur, f(11.5, Fam::Mono), lk().muted, 0.0, None);
-    y += 56.0;
+    y += 58.0;
 
-    // controls
-    let play_d = 70.0;
-    let gap = ((inner - play_d) / 4.0 - play_d * 1.05).max(2.0);
-    controls(app, ui, &p, full.center().x, y, play_d, lk().text, Color32::BLACK, gap, "m-np");
-    y += play_d / 2.0 + 26.0;
+    // controls: −10 s, previous, play, next, +10 s
+    m_controls(app, ui, &p, full.center().x, y, inner);
+    y += 36.0 + 26.0;
 
-    // lyrics as they're sung (or what's up next)
-    if show_card {
-        let cr = Rect::from_min_size(pos2(x0, y), vec2(inner, card_h));
-        let resp = click(ui, cr, "m-np-lyric-card");
-        let k = motion::press(ui, &resp);
-        let cr2 = motion::pressed_rect(cr, k);
-        p.rect_filled(cr2, CornerRadius::same(16), Color32::from_white_alpha(14 + (k * 10.0) as u8));
-        let lines = lyric_lines(app, &t.id);
-        match lines {
-            Some((now_l, next_l)) => {
-                text(&p, cr2.min + vec2(16.0, 13.0), Align2::LEFT_TOP, &now_l, f(16.0, Fam::Medium), lk().text, 0.0, Some(cr2.width() - 32.0));
-                text(&p, cr2.min + vec2(16.0, 40.0), Align2::LEFT_TOP, &next_l, f(14.0, Fam::Body), lk().muted.gamma_multiply(0.8), 0.0, Some(cr2.width() - 32.0));
-                if resp.clicked() {
-                    app.np_tab = NpTab::Lyrics;
-                    app.lyrics_scrolled = None;
-                    ctx.data_mut(|d| d.insert_temp(panel_id(), true));
-                }
-            }
-            None => {
-                let next = app.queue.get(app.queue_pos + 1).cloned();
-                text(&p, cr2.min + vec2(16.0, 14.0), Align2::LEFT_TOP, "UP NEXT", f(10.0, Fam::MonoMed), lk().muted, 1.6, None);
-                match &next {
-                    Some(n) => {
-                        let cv = Rect::from_min_size(pos2(cr2.right() - 16.0 - 46.0, cr2.center().y - 23.0), vec2(46.0, 46.0));
-                        rcover(app, &p, cv, &n.id, || n.cover_url(), 8);
-                        text(&p, cr2.min + vec2(16.0, 32.0), Align2::LEFT_TOP, &n.title, f(15.0, Fam::Medium), lk().text, 0.0, Some(cr2.width() - 96.0));
-                        text(&p, cr2.min + vec2(16.0, 52.0), Align2::LEFT_TOP, &n.artist, f(12.5, Fam::Body), lk().muted, 0.0, Some(cr2.width() - 96.0));
-                    }
-                    None => {
-                        text(&p, cr2.min + vec2(16.0, 34.0), Align2::LEFT_TOP, "Related songs play after this one", f(14.0, Fam::Body), lk().text, 0.0, Some(cr2.width() - 32.0));
-                    }
-                }
-                if resp.clicked() {
-                    app.np_tab = if next.is_some() { NpTab::Queue } else { NpTab::Similar };
-                    if next.is_none() {
-                        app.load_similar(&t);
-                    }
-                    ctx.data_mut(|d| d.insert_temp(panel_id(), true));
-                }
-            }
-        }
-        y += card_h + 16.0;
+    // shuffle on the left, repeat on the right
+    let on = song_accent(app);
+    let sh = Rect::from_center_size(pos2(x0 + 14.0, y + 12.0), vec2(48.0, 44.0));
+    let shr = click(ui, sh, "m-np-shuffle");
+    super::icon_shuffle(&p, sh.center(), 18.0, if app.shuffle { on } else { lk().muted });
+    if app.shuffle {
+        p.circle_filled(sh.center() + vec2(0.0, 15.0), 2.0, on);
+    }
+    if shr.clicked() {
+        buzz(app, "tick");
+        app.toggle_shuffle();
+    }
+    let rp = Rect::from_center_size(pos2(x0 + inner - 14.0, y + 12.0), vec2(48.0, 44.0));
+    let rpr = click(ui, rp, "m-np-repeat");
+    super::icon_repeat(&p, rp.center(), 19.0, if app.repeat != Repeat::Off { on } else { lk().muted }, app.repeat == Repeat::One);
+    if app.repeat != Repeat::Off {
+        p.circle_filled(rp.center() + vec2(0.0, 15.0), 2.0, on);
+    }
+    if rpr.clicked() {
+        buzz(app, "tick");
+        app.cycle_repeat();
     }
 
-    // lyrics / up next / related open a panel over the player
-    let chips = [(NpTab::Lyrics, "Lyrics"), (NpTab::Queue, "Up next"), (NpTab::Similar, "Related")];
-    let cw = (inner - 16.0) / 3.0;
-    for (i, (tab, name)) in chips.into_iter().enumerate() {
-        let cr = Rect::from_min_size(pos2(x0 + i as f32 * (cw + 8.0), y), vec2(cw, 40.0));
-        let resp = click(ui, cr, ("m-np-chip", i));
-        let k = motion::press(ui, &resp);
-        let cr = motion::pressed_rect(cr, k);
-        p.rect_filled(cr, CornerRadius::same(20), Color32::from_white_alpha(14 + (k * 14.0) as u8));
-        text(&p, cr.center(), Align2::CENTER_CENTER, name, f(13.5, Fam::Medium), lk().text, 0.0, None);
-        if resp.clicked() {
-            buzz(app, "tap");
-            app.np_tab = tab;
-            match tab {
-                NpTab::Lyrics => {
-                    app.lyrics_scrolled = None;
-                    app.ensure_lyrics();
-                }
-                NpTab::Similar => app.load_similar(&t),
-                NpTab::Queue => {}
-            }
-            ctx.data_mut(|d| d.insert_temp(panel_id(), true));
+    // ---- below the fold: lyrics, up next, more like this ----
+    let mut cy = (fold + dy - peek).max(y + 44.0);
+    cy += lyrics_card(app, ui, &p, x0, cy, inner, tint, &t) + 16.0;
+    let start = app.queue_pos + 1;
+    let next: Vec<Track> = app.queue.iter().skip(start).take(4).cloned().collect();
+    let radio = if app.settings.autoplay_radio { "Similar songs play after this one." } else { "Nothing else in the queue." };
+    cy += list_card(app, ui, &p, x0, cy, inner, "Up next", &next, radio, NpTab::Queue, &t, Some(start)) + 16.0;
+    let similar = match app.similar.get(&t.id) {
+        Some(Some(l)) => l.clone(),
+        Some(None) => vec![],
+        None => {
+            app.load_similar(&t);
+            vec![]
         }
-    }
+    };
+    cy += list_card(app, ui, &p, x0, cy, inner, "More like this", &similar, "Finding similar songs…", NpTab::Similar, &t, None) + 16.0;
+    let content_h = cy - dy + bottom + 20.0 - full.top();
+    ctx.data_mut(|d| d.insert_temp(max_id, (content_h - full.height()).max(0.0)));
 
-    // the panel
+    // the full-screen panel (expanded lyrics, queue, related)
     let open: bool = ctx.data(|d| d.get_temp(panel_id()).unwrap_or(false));
-    let k = spring(&ctx, Id::unique("m-np-panel-spring"), if open { 1.0 } else { 0.0 }, 0.42, 0.86);
+    let pdrag: Option<f32> = ctx.data(|d| d.get_temp::<Option<f32>>(Id::unique("m-panel-drag")).flatten());
+    let pid = Id::unique("m-np-panel-spring");
+    let k = match pdrag {
+        Some(px) => {
+            let k = (1.0 - px / full.height()).clamp(0.0, 1.0);
+            spring_set(&ctx, pid, k, 0.0);
+            k
+        }
+        None => spring(&ctx, pid, if open { 1.0 } else { 0.0 }, 0.42, 0.86),
+    };
     if k > 0.001 {
-        let pr = Rect::from_min_max(pos2(full.left(), full.top() + top + 64.0), full.max).translate(vec2(0.0, (1.0 - k) * full.height()));
+        ui.painter().rect_filled(full, CornerRadius::ZERO, Color32::from_black_alpha((k.clamp(0.0, 1.0) * 110.0) as u8));
+        let pr = Rect::from_min_max(pos2(full.left(), full.top() + top + 8.0), full.max).translate(vec2(0.0, (1.0 - k) * full.height()));
         np_panel(app, ui, pr, bottom, &t);
     }
 }
@@ -1617,10 +1937,31 @@ fn np_panel(app: &mut App, ui: &mut Ui, r: Rect, bottom: f32, t: &Track) {
     sheet_bg(&p, r);
     // grab handle + close
     p.rect_filled(Rect::from_center_size(pos2(r.center().x, r.top() + 10.0), vec2(40.0, 4.0)), CornerRadius::same(2), lk().dim);
-    let head = Rect::from_min_size(r.min, vec2(r.width(), 64.0));
+    // grab the top of the panel and pull it down to close it; it follows
+    // the finger and keeps its speed when let go
+    let ctx = ui.ctx().clone();
+    let head = Rect::from_min_size(r.min, vec2(r.width(), 70.0));
     let hresp = ui.interact(head, ui.scope_id().with("m-panel-head"), Sense::click_and_drag());
-    if hresp.clicked() || (hresp.drag_stopped() && hresp.drag_delta().y > 30.0) {
-        ui.ctx().data_mut(|d| d.insert_temp(panel_id(), false));
+    let drag_id = Id::unique("m-panel-drag");
+    if hresp.dragged() {
+        let cur: f32 = ctx.data(|d| d.get_temp::<Option<f32>>(drag_id).flatten()).unwrap_or(0.0);
+        ctx.data_mut(|d| d.insert_temp(drag_id, Some((cur + hresp.drag_delta().y).max(0.0))));
+    }
+    if hresp.drag_stopped() {
+        let px: f32 = ctx.data(|d| d.get_temp::<Option<f32>>(drag_id).flatten()).unwrap_or(0.0);
+        ctx.data_mut(|d| d.insert_temp::<Option<f32>>(drag_id, None));
+        let v = ctx.input(|i| i.pointer.velocity().y);
+        let hgt = r.height().max(1.0);
+        let close = if v.abs() > 500.0 { v > 0.0 } else { px > hgt * 0.25 };
+        spring_set(&ctx, Id::unique("m-np-panel-spring"), 1.0 - px / hgt, -v / hgt);
+        if close {
+            buzz(app, "tick");
+            ctx.data_mut(|d| d.insert_temp(panel_id(), false));
+        }
+    }
+    // a tap on the handle closes it too
+    if hresp.clicked() && hresp.interact_pointer_pos().is_some_and(|p| p.y < r.top() + 20.0) {
+        ctx.data_mut(|d| d.insert_temp(panel_id(), false));
     }
     let tabs = [(NpTab::Lyrics, "Lyrics"), (NpTab::Queue, "Up next"), (NpTab::Similar, "Related")];
     let sel = tabs.iter().position(|(k, _)| *k == app.np_tab).unwrap_or(0);
@@ -2059,6 +2400,7 @@ fn settings_m(app: &mut App, ui: &mut Ui) {
             let c = Rect::from_min_size(pos2(r.left() + M + (k % per) as f32 * (tile + gap), r.top() + (k / per) as f32 * (th_h + 32.0)), vec2(tile, th_h));
             let resp = click(ui, Rect::from_min_max(c.min, c.max + vec2(0.0, 24.0)), ("m-theme", k));
             let press = motion::press(ui, &resp);
+            let c0 = c;
             let c = motion::pressed_rect(c, press);
             let pc = p.with_clip_rect(c);
             pc.rect_filled(c, CornerRadius::same(14), l.bg);
@@ -2078,7 +2420,8 @@ fn settings_m(app: &mut App, ui: &mut Ui) {
             };
             pc.rect_filled(cv, CornerRadius::same(8), tile_bg);
             art::set_tone(l.tone.map(|t| t.1));
-            art::paint(&pc, cv.shrink(5.0), cover.as_deref(), if cid.is_empty() { 11 } else { art::hash(&cid) }, 16, ink, &Fam::Mono.family());
+            let cv0 = Rect::from_min_size(c0.min + vec2(10.0, 12.0), vec2(c0.width() - 20.0, c0.width() - 20.0));
+            art::paint_scaled(&pc, cv0.shrink(5.0), cv.shrink(5.0), cover.as_deref(), if cid.is_empty() { 11 } else { art::hash(&cid) }, 16, ink, &Fam::Mono.family());
             pc.rect_filled(Rect::from_min_size(pos2(c.left() + 10.0, cv.bottom() + 8.0), vec2(c.width() * 0.55, 5.0)), CornerRadius::same(3), l.text);
             pc.rect_filled(Rect::from_min_size(pos2(c.left() + 10.0, cv.bottom() + 17.0), vec2(c.width() * 0.35, 4.0)), CornerRadius::same(2), l.muted);
             pc.circle_filled(pos2(c.right() - 16.0, cv.bottom() + 13.0), 7.0, acc);

@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.4.1
+
+**Android**
+- Fixed: closing the app from recent apps now really closes it (the music stops straight away), and opening it again no longer gets stuck on the splash screen.
+- Fixed: seeking works right away, also while a song is still loading (it used to wait until about half the song had loaded).
+- Fixed: a song you were playing when the app closed now continues from where it stopped, instead of from the start.
+- 10-second back and forward buttons in the player.
+- The player scrolls: lyrics in a card under the controls (tap or ⤢ to open them full screen), then Up next and More like this. Pulling down at the top closes the player.
+- The full-screen lyrics / queue sheet can be dragged down to close.
+- No more black screen while the app starts: the splash stays until the app is ready, then the logo flies into place over a loading skeleton. The opening animation now always plays in full.
+- Haptics use the phone's vibration motor directly, so they work on every phone.
+- Smoother animations: covers are scaled instead of redrawn while they move, and covers on screen are kept ready instead of rebuilt every frame.
+- Braille is the new default cover style.
+
 ## v1.4.0
 
 **Android**
@@ -28,10 +42,8 @@
 - Back button closes sheets and the player first.
 
 **Playback**
-- Another stream source (YouTube's Meta Quest app) when the others are refused.
-- If no link passes the whole-song check, the best one is still played (it's fetched piece by piece and renewed if it stops), instead of failing.
-- Stream links are used exactly as YouTube gives them, like Mochy Desktop.
-- When a song can't play, the message says why for every source, and Settings shows a playback log.
+- Songs that used to fail to start now play.
+- When a song can't play, Settings shows a playback log.
 
 
 ## v1.2.0
@@ -51,7 +63,7 @@
 ## v1.1.0
 
 **Playback**
-- Instant play rebuilt the way Mochy Desktop does it: stream links from YouTube's visionOS app first, then the iPad and Android apps, each checked to serve the whole song. Audio downloads in 1 MB range requests, and a link that stops working mid-song is refreshed and picks up from the same byte.
+- Faster, more reliable instant play; a song that stops mid-way picks up from where it was.
 - Crossfade (2, 4, 6, 8 or 12 s).
 - Skip silence: long quiet gaps inside songs are skipped, and the clock and lyrics stay in sync.
 - Even out volume using YouTube's loudness data.
@@ -83,7 +95,7 @@
 ## v1.0.0: first public release
 
 **Playback**
-- Instant play. Stream links come from YouTube's Android client (the NewPipe / Mochy method), with yt-dlp as the fallback.
+- Instant play.
 - Links for likely next songs are looked up in the background. The next song in the queue starts loading early so tracks change without a gap.
 - Songs stream into memory. Nothing is saved unless you download.
 - Seeking never freezes the window. Seeking to the end moves on to the next song.

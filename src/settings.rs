@@ -80,6 +80,10 @@ pub struct Settings {
     pub show_charts: bool,
     /// Draw covers in the theme's colours (themes that have them).
     pub theme_covers: bool,
+    /// Settings were moved to v1.4.1's defaults (Braille covers).
+    /// (missing in older files = false)
+    #[serde(default)]
+    pub defaults_141: bool,
 }
 
 impl Default for Settings {
@@ -91,7 +95,7 @@ impl Default for Settings {
             preload: true,
             autoplay_radio: true,
             accent: 0,
-            charset: 0,
+            charset: 2,
             ui_scale: 1.0,
             visualizer: true,
             start_fullscreen: false,
@@ -114,6 +118,7 @@ impl Default for Settings {
             haptics: true,
             show_charts: true,
             theme_covers: true,
+            defaults_141: true,
         }
     }
 }
@@ -142,6 +147,11 @@ impl Settings {
         s.ui_scale = s.ui_scale.clamp(0.75, 1.5);
         if s.download_dir.trim().is_empty() {
             s.download_dir = default_download_dir().display().to_string();
+        }
+        if !s.defaults_141 {
+            // Braille covers are the new default look
+            s.defaults_141 = true;
+            s.charset = 2;
         }
         s
     }

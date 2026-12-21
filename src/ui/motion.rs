@@ -269,12 +269,6 @@ pub fn spring_set(ctx: &egui::Context, id: Id, x: f32, v: f32) {
     ctx.data_mut(|d| d.insert_temp(id, s));
 }
 
-/// Pull past an edge feels heavier the further you go (iOS rubber band).
-pub fn rubber(over: f32, dim: f32) -> f32 {
-    let c = 0.55;
-    (1.0 - 1.0 / (over.abs() * c / dim.max(1.0) + 1.0)) * dim * over.signum()
-}
-
 /// 0..1 for how pressed a widget looks (eases in and out).
 pub fn press(ui: &egui::Ui, resp: &egui::Response) -> f32 {
     let down = resp.is_pointer_button_down_on();
@@ -396,11 +390,5 @@ mod tests {
             out.textures_delta.clear();
         }
         assert!((x - 1.0).abs() < 0.01, "{x}");
-    }
-    #[test]
-    fn rubber_band_is_sublinear() {
-        assert!(rubber(100.0, 400.0) < 100.0);
-        assert!(rubber(100.0, 400.0) > 0.0);
-        assert!(rubber(-50.0, 400.0) < 0.0);
     }
 }

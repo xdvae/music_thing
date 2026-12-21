@@ -136,9 +136,35 @@ pub fn install_apk(file_name: &str) {
     request(format!("install\t{file_name}"));
 }
 
-/// A short vibration: "tap", "tick" or "strong".
+static HAPTICS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+static HAPTIC_READY: std::sync::Condvar = std::sync::Condvar::new();
+
+/// A short vibration: "tap", "tick" or "strong". Java has a thread waiting
+/// for these, so it buzzes right away.
 pub fn haptic(kind: &str) {
-    request(format!("haptic\t{kind}"));
+    let k = match kind {
+        "strong" => "strong",
+        "tick" => "tick",
+        _ => "tap",
+    };
+    let mut q = HAPTICS.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() < 4 {
+        q.push(k);
+    }
+    HAPTIC_READY.notify_one();
+}
+
+/// Called by Java's haptics thread: waits (up to a second) for the next
+/// vibration to play; "" means none.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xdvae_tunebox_MainActivity_nativeWaitHaptic<'a>(mut env: JNIEnv<'a>, _class: JClass<'a>) -> jstring {
+    let mut q = HAPTICS.lock().unwrap_or_else(|e| e.into_inner());
+    if q.is_empty() {
+        q = HAPTIC_READY.wait_timeout(q, Duration::from_secs(1)).map(|r| r.0).unwrap_or_else(|e| e.into_inner().0);
+    }
+    let k = if q.is_empty() { "" } else { q.remove(0) };
+    drop(q);
+    env.new_string(k).map(|s| jni::objects::JObject::from(s).into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
 /// What the notification should show (read by Java once a second).

@@ -50,7 +50,7 @@ Needs Android 8 or newer on a 64-bit phone (almost every phone from the last few
 
 ## Features
 
-- **Instant play.** Songs stream straight from YouTube the way Mochy Desktop does it: one small request as YouTube's visionOS app (then the iPad and Android apps if needed) gives a direct audio link, which is checked and streamed in 1 MB pieces. Songs start in well under a second. Nothing is saved unless you choose to download.
+- **Instant play.** Songs start in well under a second, and you can jump anywhere in a song straight away. Nothing is saved unless you choose to download.
 - **Crossfade, skip silence, even volume, equaliser.** Blend songs into each other (2–12 s), jump over long silent gaps, play every song at the same loudness, and pick an EQ preset.
 - **ASCII everything.** Album covers become characters in the picture's own colours, and the progress bar, volume, visualizer and buttons are text too. Seven character styles (classic, detailed, braille, blocks, dots, dither, binary) and six accent colours.
 - **Better lyrics.** Word-by-word karaoke lyrics where available, from free sources that need no account: BetterLyrics, Unison, LRCLIB, SimpMusic, NetEase and YouTube Music. They scroll with the song (scroll yourself any time) and you can click a line to jump to it.
@@ -89,35 +89,9 @@ Needs Android 8 or newer on a 64-bit phone (almost every phone from the last few
 ## Troubleshooting
 
 - **A song won't play.** Open Settings → **update yt-dlp**, then try again. YouTube changes things often.
-- **"Still loading — you can seek in a moment."** You can seek once a song has fully loaded, usually a couple of seconds after it starts.
 - **Spotify sign-in.** Create an app at [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard), add `http://127.0.0.1:5588/callback` as a redirect URI, and paste its Client ID in *Import from Spotify*. tunebox doesn't use Spotify's own app ID (that's against Spotify's terms), so this one-time step is needed for the full liked-songs list. Links and exports work without it.
 - **Where are my files?** Downloads go to `Downloads\tunebox` (you can change it in Settings). Liked songs, history and settings are under Settings → **open data folder**.
 - **Found a bug?** [Open an issue](https://github.com/xdvae/music_thing/issues) with a screenshot. If tunebox crashed, attach `crash.log` from the data folder.
-
-## How it works
-
-```
-search ─► YouTube Music API (InnerTube, WEB_REMIX) ─► songs, albums, suggestions, radio
-play   ─► InnerTube player as visionOS → iPadOS → Android ─► direct audio link (checked)
-           └─ if those fail ─► yt-dlp
-       ─► 1 MB range requests into memory ─► decoder ─► effects (EQ, fades, skip silence) ─► speakers
-lyrics ─► BetterLyrics · Unison · LRCLIB · SimpMusic · NetEase · YouTube Music, all at once ─► best one wins
-```
-
-| File | What it does |
-|---|---|
-| `src/innertube.rs` | Fast stream links from YouTube's visionOS / iPad / Android clients (the Mochy Desktop method) |
-| `src/ytmusic.rs` | YouTube Music search, albums, suggestions and song radio |
-| `src/stream.rs` | Streams a song into memory and plays it while it arrives |
-| `src/resolve.rs` | Looks up links ahead of time for songs you're likely to play |
-| `src/ytdlp.rs` | yt-dlp, used as a fallback and for downloads |
-| `src/fx.rs` | Crossfade, skip silence, loudness evening and the equaliser |
-| `src/spotify.rs` | Spotify import: links, export files, sign-in, matching |
-| `src/art.rs` | Turns cover images into colour ASCII art |
-| `src/ui.rs` | Every screen |
-| `src/theme.rs` | Colours, per-song palettes, fonts |
-| `src/settings.rs`, `src/store.rs` | Settings, liked songs, history, downloads, last session |
-| `src/lyrics.rs` | Lyrics from six free sources, with word timing |
 
 ## Build from source
 
@@ -129,14 +103,14 @@ cd music_thing
 cargo run --release
 ```
 
-For playback fallback and downloads, put `yt-dlp` and `deno` on your PATH or next to the binary. On Windows, `build-windows.bat` builds the app and fetches both.
+For downloads on desktop, put `yt-dlp` and `deno` on your PATH or next to the binary. On Windows, `build-windows.bat` builds the app and fetches both.
 
 To release a new version, bump `version` in `Cargo.toml`, update `CHANGELOG.md` and `docs/release-notes.md`, then push to `main`. GitHub Actions builds the Windows and Linux downloads and publishes them as a new release.
 
 ## Credits
 
-- [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [NewPipe Extractor](https://github.com/TeamNewPipe/NewPipeExtractor) for figuring out how YouTube works
-- [Mochy Music](https://github.com/realidkroo/Mochy-Music) and [Mochy Desktop](https://github.com/ryukeicii/Mochy-Desktop) for the inspiration and the instant-play approach
+- [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [NewPipe Extractor](https://github.com/TeamNewPipe/NewPipeExtractor)
+- [Mochy Music](https://github.com/realidkroo/Mochy-Music) and [Mochy Desktop](https://github.com/ryukeicii/Mochy-Desktop) for the inspiration
 - [better-lyrics](https://github.com/better-lyrics/better-lyrics) for its lyrics service, and [Square](https://github.com/Lelonio/Square) for the idea of importing Spotify likes (tunebox has its own code for both)
 - [egui](https://github.com/emilk/egui), [rodio](https://github.com/RustAudio/rodio) and [symphonia](https://github.com/pdeljanov/Symphonia)
 - Fonts: [Inter](https://github.com/rsms/inter) and [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) (SIL Open Font License)
