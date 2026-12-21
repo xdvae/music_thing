@@ -4,6 +4,7 @@
 #[cfg(target_os = "android")]
 mod android;
 mod art;
+mod charts;
 mod diag;
 mod innertube;
 mod lyrics;
@@ -17,6 +18,7 @@ mod fx;
 mod theme;
 mod track;
 mod ui;
+pub mod updater;
 mod ytdlp;
 mod ytmusic;
 
@@ -97,6 +99,8 @@ pub enum Msg {
     Lyrics { id: String, lyrics: lyrics::Lyrics },
     Saved { track: Track, result: Result<PathBuf, String> },
     YtdlpInfo(String),
+    Chart(charts::Chart),
+    ChartsDone,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -247,6 +251,11 @@ pub struct App {
     // home
     pub recs: Vec<RecSection>,
     pub recs_loading: bool,
+    /// Top charts (Spotify's top-50 playlists matched to YouTube Music).
+    pub charts: Vec<charts::Chart>,
+    pub charts_loading: bool,
+    pub update: updater::Shared,
+    update_told: bool,
     recs_at: Option<Instant>,
     plays_since_recs: u32,
     radio_for: Option<String>,
@@ -364,6 +373,10 @@ impl App {
             suggest: Suggest::default(),
             recs: vec![],
             recs_loading: false,
+            charts: charts::cached(),
+            charts_loading: false,
+            update: Default::default(),
+            update_told: false,
             recs_at: None,
             plays_since_recs: 0,
             radio_for: None,
@@ -419,6 +432,10 @@ impl App {
         app.apply_volume();
         app.restore_session();
         app.load_recs();
+        app.load_charts(false);
+        if app.settings.check_updates {
+            updater::check(&app.update, app.ctx.clone());
+        }
         // Get links ready for what's on the home screen.
         let ids: Vec<String> = app.lib.history.iter().take(4).map(|t| t.id.clone()).collect();
         app.preload(&ids, false);
@@ -747,6 +764,36 @@ impl App {
 
     /// Build the home screen rows from YouTube Music's song radio, seeded
     /// with what you've played and liked.
+    /// Refresh the top charts in the background (old ones stay meanwhile).
+    pub fn load_charts(&mut self, force: bool) {
+        if self.charts_loading {
+            return;
+        }
+        let stale: Vec<_> = charts::LISTS
+            .iter()
+            .filter(|l| force || !self.charts.iter().any(|c| c.id == l.0 && charts::is_fresh(c)))
+            .copied()
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        self.charts_loading = true;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            for (id, title, sub) in stale {
+                match charts::fetch(id, title, sub) {
+                    Ok(c) => {
+                        let _ = tx.send(Msg::Chart(c));
+                        ctx.request_repaint();
+                    }
+                    Err(e) => diag::log(&format!("chart {title}: {e}")),
+                }
+            }
+            let _ = tx.send(Msg::ChartsDone);
+            ctx.request_repaint();
+        });
+    }
+
     pub fn load_recs(&mut self) {
         self.recs_loading = true;
         self.recs_at = Some(Instant::now());
@@ -1459,6 +1506,15 @@ impl App {
     // ---------- per-frame ----------
 
     fn poll(&mut self) {
+        if !self.update_told {
+            let avail = updater::lock(&self.update).available.as_ref().map(|r| r.version.clone());
+            if let Some(v) = avail {
+                self.update_told = true;
+                if !ui::is_mobile() {
+                    self.set_status(format!("tunebox {v} is out — settings ▸ updates"));
+                }
+            }
+        }
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Search { req, result, source } => {
@@ -1526,6 +1582,16 @@ impl App {
                     self.suggest.albums = albums;
                     let ids: Vec<String> = self.suggest.songs.iter().take(2).map(|t| t.id.clone()).collect();
                     self.preload(&ids, false);
+                }
+                Msg::ChartsDone => self.charts_loading = false,
+                Msg::Chart(c) => {
+                    match self.charts.iter_mut().find(|x| x.id == c.id) {
+                        Some(x) => *x = c,
+                        None => self.charts.push(c),
+                    }
+                    let order = |id: &str| charts::LISTS.iter().position(|l| l.0 == id).unwrap_or(99);
+                    self.charts.sort_by_key(|c| order(&c.id));
+                    charts::save(&self.charts);
                 }
                 Msg::Recs { sections } => {
                     self.recs_loading = false;

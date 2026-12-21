@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.4.0
+
+**Android**
+- The notification and lock screen now show the song, its cover, a seek bar and previous / play-pause / next (headphone buttons too).
+- Fixed: reopening the app after swiping it away from recent apps got stuck on the icon.
+- Fixed: after opening lyrics, the next song's player opened straight on the lyrics instead of the song.
+- Opening animation: the logo from the splash screen flies into place at the top of Home.
+- In-app updates: tunebox checks GitHub for a new version, downloads it and opens Android's installer (Settings → About → Check for updates).
+- Motion: the player follows your finger when you drag it up or down and keeps the speed when you let go (springs, interruptible); the cover flies between the mini player and the player; cover grows when playing and shrinks when paused; swipe the cover sideways to change songs; buttons press in; pages fade in; the tab marker slides. Haptics on taps. All can be turned off (Settings → Look → Motion).
+- Themes: Classic (unchanged), Cover (the whole app takes the colour of the song playing), Gruvbox, Kanagawa, Everforest, Vinyl, OLED. The palette themes also draw the ASCII covers in their own colours.
+- Fuller player: the song's colours drift slowly behind it, and a card shows the lyric being sung (or what's up next).
+
+**Home**
+- Charts: Top 50 Global, Viral 50, Top 50 India and Top Songs Global, matched to YouTube Music and refreshed every 12 hours.
+
+**Desktop**
+- Settings → About → updates: check for a new version and download it.
+
 ## v1.3.0
 
 **Android**

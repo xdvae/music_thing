@@ -181,7 +181,7 @@ fn match_all(job: &Arc<Job>, songs: Vec<Wanted>, repaint: Arc<impl Fn() + Send +
     };
 }
 
-fn find_on_youtube(w: &Wanted) -> Result<Option<Track>, ()> {
+pub(crate) fn find_on_youtube(w: &Wanted) -> Result<Option<Track>, ()> {
     let first_artist = w.artist.split([',', '&']).next().unwrap_or("").trim();
     let q = format!("{} {}", w.title, first_artist);
     let mut results = Vec::new();
@@ -267,7 +267,7 @@ pub fn parse_link(s: &str) -> Option<(&'static str, String)> {
     None
 }
 
-fn from_link(url: &str) -> Result<(String, Vec<Wanted>), String> {
+pub(crate) fn from_link(url: &str) -> Result<(String, Vec<Wanted>), String> {
     let (kind, id) = parse_link(url).ok_or("that doesn't look like a Spotify playlist or album link")?;
     let page = format!("https://open.spotify.com/embed/{kind}/{id}");
     let mut resp = crate::net::agent()

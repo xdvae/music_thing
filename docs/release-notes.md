@@ -8,6 +8,16 @@
 
 No installer is needed: everything it needs is in the folder. On Windows, if you see *"Windows protected your PC"*, click **More info → Run anyway** (the app isn't code-signed).
 
+## What's new in v1.4.0
+
+- **Proper media notification and lock screen** on Android: cover, title, seek bar, previous / play / next
+- **Fixed** the app getting stuck on its icon after being swiped away, and the player opening on lyrics
+- **Updates inside the app**: tunebox tells you when a new version is out and installs it
+- **Charts on Home**: Top 50 Global, Viral 50, Top 50 India and more
+- **Smooth, springy motion** on the phone: drag the player, the cover flies, swipe to skip, haptics
+- **Themes**: Cover (colours from the song), Gruvbox, Kanagawa, Everforest, Vinyl, OLED, with Classic as it was
+- **Opening animation**: the logo flies from the splash screen into Home
+
 ## What's new in v1.3.0
 
 - **A real phone design for Android**: bottom tabs, mini player, full-screen player, song menus as sheets, proper settings

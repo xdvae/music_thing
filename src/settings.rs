@@ -68,6 +68,18 @@ pub struct Settings {
     /// Client ID of the user's own Spotify app (for importing liked songs).
     #[serde(default)]
     pub spotify_client_id: String,
+    /// Look for a new version on start.
+    pub check_updates: bool,
+    /// Phone look: 0 Classic, 1 Aurora, 2 OLED, 3 Sunset, 4 Mono.
+    pub mobile_theme: usize,
+    /// Spring animations and transitions (off: quicker, plainer moves).
+    pub motion: bool,
+    /// Little vibrations on taps (phone).
+    pub haptics: bool,
+    /// Show the chart sections on Home.
+    pub show_charts: bool,
+    /// Draw covers in the theme's colours (themes that have them).
+    pub theme_covers: bool,
 }
 
 impl Default for Settings {
@@ -96,6 +108,12 @@ impl Default for Settings {
             lyrics_size: 100,
             full_colour: true,
             spotify_client_id: String::new(),
+            check_updates: true,
+            mobile_theme: 0,
+            motion: true,
+            haptics: true,
+            show_charts: true,
+            theme_covers: true,
         }
     }
 }

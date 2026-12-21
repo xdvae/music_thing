@@ -43,6 +43,12 @@ fn grid_cols(inner: f32, min: f32, gap: f32, max: usize) -> (usize, f32) {
 
 mod mobile;
 
+/// Is the phone layout in use?
+pub fn is_mobile() -> bool {
+    mobile::wanted()
+}
+mod motion;
+
 pub fn draw(app: &mut App, ui: &mut Ui) {
     if mobile::wanted() {
         mobile::draw(app, ui);
@@ -1619,6 +1625,27 @@ fn settings_page(app: &mut App, ui: &mut Ui) {
     let p = form.row("yt-dlp", &info, 170.0, 34.0);
     if bracket_right(ui, &painter, p, "update yt-dlp", th::MUTED, true, "ytdlp-up").1 {
         app.update_ytdlp();
+    }
+    {
+        let (checking, avail, err) = {
+            let u = crate::updater::lock(&app.update);
+            (u.checking, u.available.as_ref().map(|r| r.version.clone()), u.error.clone())
+        };
+        let desc = match (&avail, checking, &err) {
+            (_, true, _) => "checking…".to_string(),
+            (Some(v), _, _) => format!("tunebox {v} is out"),
+            (None, _, Some(e)) => format!("couldn't check: {e}"),
+            _ => "looks on GitHub for a newer version".to_string(),
+        };
+        let label_s = if avail.is_some() { "download" } else { "check now" };
+        let p = form.row("updates", &desc, bracket_w(&painter, label_s), 34.0);
+        if bracket_right(ui, &painter, p, label_s, if avail.is_some() { th::accent() } else { th::MUTED }, true, "upd").1 {
+            if avail.is_some() {
+                crate::updater::install(&app.update, ui.ctx().clone());
+            } else {
+                crate::updater::check(&app.update, ui.ctx().clone());
+            }
+        }
     }
     let p = form.row(&format!("tunebox {}", env!("CARGO_PKG_VERSION")), "settings, liked songs and history live in the app data folder", 190.0, 34.0);
     if bracket_right(ui, &painter, p, "open data folder", th::MUTED, true, "data-open").1 {

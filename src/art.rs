@@ -60,6 +60,26 @@ pub fn full_colour() -> bool {
     FULL_COLOUR.load(Ordering::Relaxed)
 }
 
+thread_local! {
+    /// A theme's colour ramp for covers (dark → light), instead of the
+    /// cover's own colours.
+    static TONE: std::cell::Cell<Option<[Color32; 3]>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn set_tone(t: Option<[Color32; 3]>) {
+    TONE.with(|c| c.set(t));
+}
+
+pub fn tone() -> Option<[Color32; 3]> {
+    TONE.with(|c| c.get())
+}
+
+/// A colour on a three-stop ramp, 0..1.
+fn ramp(t: [Color32; 3], x: f32) -> Color32 {
+    let x = x.clamp(0.0, 1.0);
+    if x < 0.5 { t[0].lerp_to_gamma(t[1], x * 2.0) } else { t[1].lerp_to_gamma(t[2], (x - 0.5) * 2.0) }
+}
+
 const GRID: usize = 80;
 
 /// A cover, shrunk: brightness (0 = background/empty) and colour per cell.
@@ -330,7 +350,13 @@ pub fn paint(painter: &egui::Painter, rect: Rect, cover: Option<&Cover>, seed: u
                 }
             };
             let level = if ch == ' ' { 0.0 } else { val.max(0.25) };
+            let tone = tone();
             let col = match (colour, cover) {
+                _ if tone.is_some() => {
+                    // the theme's colours, by brightness (6 steps keep runs long)
+                    let q = (level * 6.0).round() / 6.0;
+                    ramp(tone.unwrap_or_default(), q)
+                }
                 (true, Some(c)) => {
                     let [r, g, b] = c.rgb[c.at(u, v)];
                     // lift dark colours so they read on a dark tile, and round
