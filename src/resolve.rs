@@ -60,14 +60,13 @@ impl Resolver {
             wake: Condvar::new(),
             format: Mutex::new(format),
         });
-        if let Some(bin) = bin {
-            // A few workers: the fast lookup takes a few hundred ms, so
-            // these keep up with hovering and scrolling.
-            for _ in 0..3 {
-                let r2 = r.clone();
-                let bin = bin.clone();
-                std::thread::spawn(move || r2.worker(bin));
-            }
+        // A few workers: the fast lookup takes a few hundred ms, so these
+        // keep up with hovering and scrolling. (yt-dlp, when there is one,
+        // is only for links the fast lookup can't get.)
+        for _ in 0..3 {
+            let r2 = r.clone();
+            let bin = bin.clone();
+            std::thread::spawn(move || r2.worker(bin));
         }
         r
     }
@@ -123,7 +122,7 @@ impl Resolver {
         self.lock().ready.remove(id);
     }
 
-    fn worker(self: Arc<Self>, bin: PathBuf) {
+    fn worker(self: Arc<Self>, bin: Option<PathBuf>) {
         loop {
             let batch: Vec<String> = {
                 let mut g = self.lock();
@@ -150,8 +149,8 @@ impl Resolver {
                     Err(_) => slow.push(id.clone()),
                 }
             }
-            if !slow.is_empty() {
-                self.run_batch(&bin, &slow, &format);
+            if let (false, Some(bin)) = (slow.is_empty(), &bin) {
+                self.run_batch(bin, &slow, &format);
             }
             let mut g = self.lock();
             for id in &batch {

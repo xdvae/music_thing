@@ -1,0 +1,44 @@
+// The Android app: a thin Java shell (NativeActivity + a media playback
+// service) around the Rust app in libtunebox.so, which CI builds into
+// src/main/jniLibs/arm64-v8a/ before running Gradle.
+plugins {
+    id 'com.android.application' version '8.7.3'
+}
+
+android {
+    namespace 'com.xdvae.tunebox'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.xdvae.tunebox'
+        minSdk 26
+        targetSdk 35
+        versionCode((project.findProperty('versionCode') ?: '1') as int)
+        versionName(project.findProperty('versionName') ?: 'dev')
+        ndk { abiFilters 'arm64-v8a' }
+    }
+
+    // A fixed key so new versions install over old ones. It's public (this
+    // is a sideloaded app); swap in a secret key before any store release.
+    signingConfigs {
+        release {
+            storeFile file('tunebox.jks')
+            storePassword 'tunebox'
+            keyAlias 'tunebox'
+            keyPassword 'tunebox'
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.release
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    packaging {
+        jniLibs { useLegacyPackaging true }
+    }
+}

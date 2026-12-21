@@ -1,7 +1,7 @@
 name: release
 
 # When the version in Cargo.toml hasn't been released yet, this builds
-# tunebox for Windows and Linux, bundles yt-dlp + deno next to it, and
+# tunebox for Windows, Linux and Android, bundles yt-dlp + deno next to it, and
 # publishes a GitHub release tagged v<version>. To release: bump the version
 # in Cargo.toml, update docs/release-notes.md, push to main.
 on:
@@ -82,8 +82,30 @@ jobs:
           name: linux
           path: tunebox-linux-x64.tar.gz
 
+  android:
+    needs: check
+    if: needs.check.outputs.new == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+      - run: bash android/build-apk.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: tunebox-android-arm64.apk
+
   release:
-    needs: [check, windows, linux]
+    needs: [check, windows, linux, android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -99,4 +121,5 @@ jobs:
           files: |
             tunebox-windows-x64.zip
             tunebox-linux-x64.tar.gz
+            tunebox-android-arm64.apk
           make_latest: true

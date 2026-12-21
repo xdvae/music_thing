@@ -192,7 +192,17 @@ const SYSTEM_FALLBACKS: &[&str] = &[
     r"C:\Windows\Fonts\malgun.ttf",
     r"C:\Windows\Fonts\seguisym.ttf",
 ];
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
+const SYSTEM_FALLBACKS: &[&str] = &[
+    "/system/fonts/NotoSansDevanagariUI-VF.ttf",
+    "/system/fonts/NotoSansDevanagari-VF.ttf",
+    "/system/fonts/NotoSansDevanagariUI-Regular.ttf",
+    "/system/fonts/NotoSansGurmukhiUI-VF.ttf",
+    "/system/fonts/NotoSansGurmukhiUI-Regular.ttf",
+    "/system/fonts/NotoSansCJK-Regular.ttc",
+    "/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf",
+];
+#[cfg(all(not(windows), not(target_os = "android")))]
 const SYSTEM_FALLBACKS: &[&str] = &[
     "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
     "/usr/share/fonts/noto/NotoSansDevanagari-Regular.ttf",

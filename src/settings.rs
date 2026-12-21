@@ -101,6 +101,10 @@ impl Default for Settings {
 }
 
 pub fn default_download_dir() -> PathBuf {
+    // the Android app sets this to its own Music folder
+    if let Some(d) = std::env::var_os("TUNEBOX_DOWNLOADS") {
+        return PathBuf::from(d);
+    }
     directories::UserDirs::new()
         .and_then(|u| u.download_dir().map(|d| d.to_path_buf()).or_else(|| Some(u.home_dir().join("Downloads"))))
         .unwrap_or_else(std::env::temp_dir)
@@ -159,11 +163,13 @@ pub fn open_folder(p: &std::path::Path) {
 
 /// Open a web page in the default browser.
 pub fn open_url(url: &str) {
+    #[cfg(target_os = "android")]
+    crate::android::open_url(url);
     #[cfg(windows)]
     let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 

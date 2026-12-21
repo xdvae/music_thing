@@ -91,6 +91,20 @@ fn keyboard(app: &mut App, ui: &mut Ui) {
     if i.pointer.button_pressed(egui::PointerButton::Extra1) {
         app.go_back();
     }
+    // the phone's back button
+    if i.key_pressed(Key::BrowserBack) {
+        if typing {
+            ui.ctx().memory_mut(|m| m.request_focus(Id::NULL));
+        } else if app.suggest.open {
+            app.suggest.open = false;
+        } else if app.can_back() {
+            app.go_back();
+        } else {
+            #[cfg(target_os = "android")]
+            crate::android::move_to_back();
+        }
+        return;
+    }
     if i.pointer.button_pressed(egui::PointerButton::Extra2) {
         app.go_forward();
     }

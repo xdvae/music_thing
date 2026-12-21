@@ -1,2 +1,6 @@
 /target
 /dist
+android/build/
+android/.gradle/
+android/src/main/jniLibs/
+tunebox-android-arm64.apk

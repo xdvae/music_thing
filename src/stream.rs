@@ -181,10 +181,10 @@ impl Seek for MemReader {
 /// Asks yt-dlp for AAC/.m4a (rodio decodes that natively). If a video has no
 /// such format and ffmpeg is installed, yt-dlp's best audio is piped through
 /// ffmpeg and turned into mp3 on the fly.
-pub fn start(bin: &Path, track: &Track, format: &str) -> Result<Arc<Stream>, String> {
+pub fn start(bin: Option<&Path>, track: &Track, format: &str) -> Result<Arc<Stream>, String> {
     let s = new_stream(&track.id);
     let format = format.to_string();
-    let bin = bin.to_path_buf();
+    let bin = bin.map(Path::to_path_buf);
     let url = track.watch_url();
     let id = track.id.clone();
     let st = s.clone();
@@ -204,7 +204,11 @@ pub fn start(bin: &Path, track: &Track, format: &str) -> Result<Arc<Stream>, Str
             st.finish(fast.err());
             return;
         }
-        // 2) The slow way: yt-dlp pipes the audio to us.
+        // 2) The slow way: yt-dlp pipes the audio to us (not on phones).
+        let Some(bin) = bin else {
+            st.finish(Some(fast.err().unwrap_or_else(|| "couldn't get this song".into())));
+            return;
+        };
         let first = pump(&st, ytdlp_cmd(&bin, &url, &format), None);
         let err = match first {
             Ok(()) => None,
@@ -502,4 +506,18 @@ mod tests {
         let mut b = [0u8; 10];
         assert_eq!(r.read(&mut b).unwrap(), 0);
     }
+}
+
+/// Get a whole song into memory without yt-dlp (downloads on Android).
+pub fn fetch_whole(track: &Track, format: &str) -> Result<Vec<u8>, String> {
+    let s = start(None, track, format)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    while !s.is_finished() {
+        if std::time::Instant::now() > deadline {
+            s.cancel();
+            return Err("download timed out".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    s.bytes().ok_or_else(|| s.error().unwrap_or_else(|| "download failed".into()))
 }

@@ -2,11 +2,31 @@
 name = "tunebox"
 version = "1.1.0"
 edition = "2024"
-description = "A tiny desktop music player: search YouTube Music, play the audio."
+description = "A fast music player with an ASCII look: search YouTube Music, play instantly. Windows, Linux, Android."
+
+# The app lives in the library; `main.rs` is the desktop entry point and
+# `android.rs` the Android one (built as libtunebox.so).
+[lib]
+name = "tunebox"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tunebox"
+path = "src/main.rs"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+# GUI (Windows / X11 / Wayland)
+eframe = "0.38.0"
+
+[target.'cfg(target_os = "android")'.dependencies]
+# GUI on Android: OpenGL ES through NativeActivity (accessibility needs GameActivity, so it's off)
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "android-native-activity"] }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "android-native-activity"] }
+# talking to the Java side (notification, browser, back button)
+jni = "0.21"
+ndk-context = "0.1"
 
 [dependencies]
-# GUI (OpenGL backend, works on Windows / X11 / Wayland)
-eframe = "0.38.0"
 # Audio output + decoding (m4a/AAC, mp3, flac, ogg, wav)
 rodio = "0.23.0"
 # HTTP for the YouTube Music (InnerTube) search request.
