@@ -1,0 +1,49 @@
+# Xcode project for the iPhone app (generate it with `xcodegen` in this
+# folder, or use the ready-made one from the GitHub release). The app is
+# the Rust library ../target/aarch64-apple-ios/release/libtunebox.a plus the
+# small Swift side in tunebox/.
+name: tunebox
+options:
+  bundleIdPrefix: com.xdvae
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+configFiles:
+  Debug: Rust.xcconfig
+  Release: Rust.xcconfig
+targets:
+  tunebox:
+    type: application
+    platform: iOS
+    sources:
+      - path: tunebox
+        excludes: ["Info.plist"]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.xdvae.tunebox
+        PRODUCT_NAME: tunebox
+        MARKETING_VERSION: "VERSION"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: tunebox/tunebox.h
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        LIBRARY_SEARCH_PATHS: $(PROJECT_DIR)/lib
+        ENABLE_BITCODE: NO
+        DEAD_CODE_STRIPPING: YES
+        CODE_SIGN_STYLE: Automatic
+        INFOPLIST_FILE: tunebox/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SUPPORTS_MACCATALYST: NO
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+    dependencies:
+      - sdk: UIKit.framework
+      - sdk: AVFoundation.framework
+      - sdk: MediaPlayer.framework
+      - sdk: Metal.framework
+      - sdk: QuartzCore.framework
+      - sdk: AudioToolbox.framework
+      - sdk: CoreAudio.framework
+      - sdk: Security.framework
+      - sdk: UniformTypeIdentifiers.framework

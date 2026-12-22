@@ -113,7 +113,7 @@ fn keyboard(app: &mut App, ui: &mut Ui) {
             app.go_back();
         } else {
             #[cfg(target_os = "android")]
-            crate::android::move_to_back();
+            crate::platform::move_to_back();
         }
         return;
     }

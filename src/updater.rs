@@ -152,7 +152,7 @@ pub fn install(state: &Shared, ctx: eframe::egui::Context) {
             Ok(()) => {
                 s.installing = true;
                 #[cfg(target_os = "android")]
-                crate::android::install_apk("update.apk");
+                crate::platform::install_apk("update.apk");
             }
             Err(e) => s.error = Some(format!("update download failed: {e}")),
         }

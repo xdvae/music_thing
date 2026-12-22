@@ -20,19 +20,19 @@ const ROW_H: f32 = 68.0;
 
 /// Use the phone layout?
 pub fn wanted() -> bool {
-    cfg!(target_os = "android") || std::env::var_os("TUNEBOX_MOBILE").is_some()
+    cfg!(any(target_os = "android", target_os = "ios")) || std::env::var_os("TUNEBOX_MOBILE").is_some()
 }
 
 /// Space taken by the status bar, the navigation bar and the keyboard, in
 /// points: (top, bottom, keyboard).
 fn insets(ctx: &egui::Context) -> (f32, f32, f32) {
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     {
         let ppp = ctx.pixels_per_point().max(0.5);
-        let (t, b, k) = crate::android::insets_px();
+        let (t, b, k) = crate::platform::insets_px();
         (t / ppp, b / ppp, k / ppp)
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let _ = ctx;
         let env = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
@@ -180,8 +180,8 @@ fn cover_bg(app: &App, id: &str, cover: Option<&art::Cover>) -> Color32 {
 /// A little vibration (phone only, if turned on).
 pub fn buzz(app: &App, kind: &str) {
     if app.settings.haptics {
-        #[cfg(target_os = "android")]
-        crate::android::haptic(kind);
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        crate::platform::haptic(kind);
     }
     let _ = kind;
 }
@@ -2472,7 +2472,7 @@ fn settings_m(app: &mut App, ui: &mut Ui) {
     {
         let mut g = Group::new(ui, "Look");
         changed |= g.toggle("Motion", "Springy animations and moving colour", &mut app.settings.motion, "motion");
-        if cfg!(target_os = "android") {
+        if cfg!(any(target_os = "android", target_os = "ios")) {
             changed |= g.toggle("Haptics", "A light tap under your finger", &mut app.settings.haptics, "haptics");
         }
         changed |= g.toggle("Charts on Home", "Top songs worldwide and in India", &mut app.settings.show_charts, "charts");
@@ -2732,7 +2732,7 @@ fn import_m(app: &mut App, ui: &mut Ui) {
     }
 
     // 2. a file
-    let on_phone = cfg!(target_os = "android");
+    let on_phone = cfg!(any(target_os = "android", target_os = "ios"));
     let body = card(
         ui,
         "02",
@@ -2742,8 +2742,8 @@ fn import_m(app: &mut App, ui: &mut Ui) {
     );
     if on_phone {
         if pill(ui, &p, Rect::from_min_size(body.min, vec2(body.width(), 46.0)), "Choose file", true, "m-imp-pick") && !busy {
-            #[cfg(target_os = "android")]
-            crate::android::pick_file();
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            crate::platform::pick_file();
         }
     } else {
         let fr = Rect::from_min_size(body.min, vec2(body.width(), 46.0));

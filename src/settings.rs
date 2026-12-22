@@ -191,13 +191,13 @@ pub fn open_folder(p: &std::path::Path) {
 
 /// Open a web page in the default browser.
 pub fn open_url(url: &str) {
-    #[cfg(target_os = "android")]
-    crate::android::open_url(url);
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    crate::platform::open_url(url);
     #[cfg(windows)]
     let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    #[cfg(all(unix, not(target_os = "macos"), not(any(target_os = "android", target_os = "ios"))))]
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 

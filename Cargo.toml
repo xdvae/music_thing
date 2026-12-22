@@ -2,10 +2,11 @@
 name = "tunebox"
 version = "1.4.4"
 edition = "2024"
-description = "A fast music player with an ASCII look: search YouTube Music, play instantly. Windows, Linux, Android."
+description = "A fast music player with an ASCII look: search YouTube Music, play instantly. Windows, Linux, Android, iPhone."
 
-# The app lives in the library; `main.rs` is the desktop entry point and
-# `android.rs` the Android one (built as libtunebox.so).
+# The app lives in the library; `main.rs` is the desktop entry point,
+# `android.rs` the Android one (built as libtunebox.so) and `ios.rs` the
+# iPhone one (built as libtunebox.a and linked into the Xcode app in ios/).
 [lib]
 name = "tunebox"
 path = "src/lib.rs"
@@ -14,9 +15,13 @@ path = "src/lib.rs"
 name = "tunebox"
 path = "src/main.rs"
 
-[target.'cfg(not(target_os = "android"))'.dependencies]
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 # GUI (Windows / X11 / Wayland)
 eframe = "0.38.0"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+# GUI on iPhone: Metal through wgpu
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "wgpu"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # GUI on Android: OpenGL ES through NativeActivity (accessibility needs GameActivity, so it's off)

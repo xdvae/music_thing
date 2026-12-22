@@ -49,3 +49,20 @@ jobs:
         with:
           name: TuneBox-Android
           path: tunebox-android-arm64.apk
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - run: brew install xcodegen
+      - run: bash ios/build-ios.sh --ipa
+      - name: Pack the Xcode project
+        run: cd ios && zip -qry ../tunebox-ios-xcode.zip tunebox.xcodeproj tunebox lib Rust.xcconfig
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TuneBox-iOS
+          path: |
+            tunebox-ios.ipa
+            tunebox-ios-xcode.zip

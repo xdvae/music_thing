@@ -3,6 +3,10 @@
 
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(target_os = "ios")]
+mod ios;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+mod platform;
 mod art;
 mod charts;
 mod diag;
@@ -48,7 +52,7 @@ fn init_process() {
 }
 
 /// Run the desktop app (Windows / Linux).
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn run() -> eframe::Result {
     init_process();
     let options = eframe::NativeOptions {
@@ -362,7 +366,7 @@ impl App {
                 None
             }
         };
-        if ytdlp.is_none() && !cfg!(target_os = "android") {
+        if ytdlp.is_none() && !cfg!(any(target_os = "android", target_os = "ios")) {
             status = "yt-dlp not found — put yt-dlp next to tunebox or on your PATH".into();
         }
 
@@ -1363,43 +1367,43 @@ impl App {
 
     /// Work that must keep happening while no frames are drawn (the Android
     /// app in the background): change songs on time, finish imports.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     pub fn background_tick(&mut self) {
         self.poll();
         self.apply_import();
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         self.sync_platform();
         self.sync_platform();
     }
 
     /// Keep the phone's notification in step, and act on its buttons and
     /// the back button.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     fn sync_platform(&mut self) {
-        if let Some((name, text)) = android::take_picked_file() {
+        if let Some((name, text)) = platform::take_picked_file() {
             self.start_import(spotify::Source::Text { name, text });
         }
-        for cmd in android::take_commands() {
+        for cmd in platform::take_commands() {
             let playing = self.state == State::Playing && !self.is_paused();
             match cmd {
-                android::Cmd::PlayPause => self.toggle_pause(),
-                android::Cmd::Next => self.next(),
-                android::Cmd::Prev => self.prev(),
-                android::Cmd::Seek(d) => self.seek(d),
-                android::Cmd::Play if !playing => self.toggle_pause(),
-                android::Cmd::Pause if playing => self.toggle_pause(),
+                platform::Cmd::PlayPause => self.toggle_pause(),
+                platform::Cmd::Next => self.next(),
+                platform::Cmd::Prev => self.prev(),
+                platform::Cmd::Seek(d) => self.seek(d),
+                platform::Cmd::Play if !playing => self.toggle_pause(),
+                platform::Cmd::Pause if playing => self.toggle_pause(),
                 _ => {}
             }
         }
         let playing = self.state != State::Idle && !self.is_paused();
         match &self.now {
-            Some(t) => android::set_now_playing(&t.id, &t.title, &t.artist, playing, self.position(), self.duration, &t.cover_url()),
-            None => android::set_now_playing("", "", "", false, Duration::ZERO, None, ""),
+            Some(t) => platform::set_now_playing(&t.id, &t.title, &t.artist, playing, self.position(), self.duration, &t.cover_url()),
+            None => platform::set_now_playing("", "", "", false, Duration::ZERO, None, ""),
         }
     }
 
     /// Save everything (Android can stop the app without warning).
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     pub fn save_all(&mut self) {
         self.save_session();
         self.lib.save();
