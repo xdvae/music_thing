@@ -12,7 +12,7 @@ cd "$(dirname "$0")/.."
 report() {
   [ -n "${GITHUB_ACTIONS:-}" ] || return 0
   set +e +o pipefail
-  grep -E -A12 '^(error|warning: unused)|error:|\*\* BUILD FAILED|ld: |Undefined symbol' "$1" | head -60 > /tmp/err.txt
+  grep -E -B2 -A8 'error:|error\[|BUILD FAILED|Undefined symbol' "$1" | grep -v 'WARNING: Using the first' | head -80 > /tmp/err.txt
   [ -s /tmp/err.txt ] || tail -40 "$1" > /tmp/err.txt
   printf '::error::%s\n' "$(sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g' /tmp/err.txt)"
 }
@@ -38,7 +38,7 @@ rm project.gen.yml
 
 if [ "${1:-}" = "--sim" ]; then
   if ! xcodebuild -project tunebox.xcodeproj -scheme tunebox -configuration Release -sdk iphonesimulator \
-    -derivedDataPath build CODE_SIGNING_ALLOWED=NO build > /tmp/xcode.log 2>&1; then
+    -derivedDataPath build ARCHS=arm64 ONLY_ACTIVE_ARCH=NO EXCLUDED_ARCHS=x86_64 CODE_SIGNING_ALLOWED=NO build > /tmp/xcode.log 2>&1; then
     tail -80 /tmp/xcode.log; report /tmp/xcode.log; exit 1
   fi
   tail -5 /tmp/xcode.log
