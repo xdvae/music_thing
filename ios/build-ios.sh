@@ -6,11 +6,23 @@
 #   bash ios/build-ios.sh --ipa      # also an unsigned tunebox-ios.ipa
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+# On CI, show what went wrong as annotations (they're readable without logs).
+report() {
+  [ -n "${GITHUB_ACTIONS:-}" ] || return 0
+  set +e +o pipefail
+  grep -E -A12 '^(error|warning: unused)|error:|\*\* BUILD FAILED|ld: |Undefined symbol' "$1" | head -60 > /tmp/err.txt
+  [ -s /tmp/err.txt ] || tail -40 "$1" > /tmp/err.txt
+  printf '::error::%s\n' "$(sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g' /tmp/err.txt)"
+}
+export CARGO_TERM_COLOR=never
 VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
 
 # the Rust library, and the system libraries it needs at link time
-LIBS=$(cargo rustc --lib --release --target aarch64-apple-ios --crate-type staticlib -- --print native-static-libs 2>&1 \
-  | tee /dev/stderr | grep 'native-static-libs:' | tail -1 | sed 's/.*native-static-libs: //')
+if ! cargo rustc --lib --release --target aarch64-apple-ios --crate-type staticlib -- --print native-static-libs > /tmp/cargo.log 2>&1; then
+  cat /tmp/cargo.log; report /tmp/cargo.log; exit 1
+fi
+LIBS=$(grep 'native-static-libs:' /tmp/cargo.log | tail -1 | sed 's/.*native-static-libs: //')
 mkdir -p ios/lib
 cp target/aarch64-apple-ios/release/libtunebox.a ios/lib/
 echo "OTHER_LDFLAGS = -ltunebox $LIBS" > ios/Rust.xcconfig
@@ -23,8 +35,11 @@ rm project.gen.yml
 
 if [ "${1:-}" = "--ipa" ]; then
   # an unsigned build to check it links, packed as an .ipa for sideloading tools
-  xcodebuild -project tunebox.xcodeproj -scheme tunebox -configuration Release -sdk iphoneos \
-    -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build | tail -20
+  if ! xcodebuild -project tunebox.xcodeproj -scheme tunebox -configuration Release -sdk iphoneos \
+    -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build > /tmp/xcode.log 2>&1; then
+    tail -80 /tmp/xcode.log; report /tmp/xcode.log; exit 1
+  fi
+  tail -5 /tmp/xcode.log
   rm -rf Payload && mkdir Payload
   cp -R build/Build/Products/Release-iphoneos/tunebox.app Payload/
   zip -qry ../tunebox-ios.ipa Payload

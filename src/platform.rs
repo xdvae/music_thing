@@ -252,7 +252,7 @@ impl eframe::App for Shell {
         drop(g);
         if cfg!(target_os = "ios") {
             // show or hide the iPhone keyboard with the text field's focus
-            let want = ui.ctx().wants_keyboard_input();
+            let want = ui.ctx().egui_wants_keyboard_input();
             if want != self.keyboard {
                 self.keyboard = want;
                 request(format!("keyboard\t{}", if want { 1 } else { 0 }));
