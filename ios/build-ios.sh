@@ -4,6 +4,7 @@
 # xcodegen (brew install xcodegen).
 #   bash ios/build-ios.sh            # → ios/tunebox.xcodeproj, ready to open
 #   bash ios/build-ios.sh --ipa      # also an unsigned tunebox-ios.ipa
+#   bash ios/build-ios.sh --sim      # a build for the iOS Simulator (ios/build/…-iphonesimulator)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -17,14 +18,16 @@ report() {
 }
 export CARGO_TERM_COLOR=never
 VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+TARGET=aarch64-apple-ios
+[ "${1:-}" = "--sim" ] && TARGET=aarch64-apple-ios-sim
 
 # the Rust library, and the system libraries it needs at link time
-if ! cargo rustc --lib --release --target aarch64-apple-ios --crate-type staticlib -- --print native-static-libs > /tmp/cargo.log 2>&1; then
+if ! cargo rustc --lib --release --target $TARGET --crate-type staticlib -- --print native-static-libs > /tmp/cargo.log 2>&1; then
   cat /tmp/cargo.log; report /tmp/cargo.log; exit 1
 fi
 LIBS=$(grep 'native-static-libs:' /tmp/cargo.log | tail -1 | sed 's/.*native-static-libs: //')
 mkdir -p ios/lib
-cp target/aarch64-apple-ios/release/libtunebox.a ios/lib/
+cp target/$TARGET/release/libtunebox.a ios/lib/
 echo "OTHER_LDFLAGS = -ltunebox $LIBS" > ios/Rust.xcconfig
 echo "Rust.xcconfig: $(cat ios/Rust.xcconfig)"
 
@@ -32,6 +35,14 @@ cd ios
 sed "s/\"VERSION\"/\"$VERSION\"/" project.yml > project.gen.yml
 xcodegen generate --spec project.gen.yml --project .
 rm project.gen.yml
+
+if [ "${1:-}" = "--sim" ]; then
+  if ! xcodebuild -project tunebox.xcodeproj -scheme tunebox -configuration Release -sdk iphonesimulator \
+    -derivedDataPath build CODE_SIGNING_ALLOWED=NO build > /tmp/xcode.log 2>&1; then
+    tail -80 /tmp/xcode.log; report /tmp/xcode.log; exit 1
+  fi
+  tail -5 /tmp/xcode.log
+fi
 
 if [ "${1:-}" = "--ipa" ]; then
   # an unsigned build to check it links, packed as an .ipa for sideloading tools
